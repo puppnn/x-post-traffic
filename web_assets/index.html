@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>X 推文流量工作台</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- 顶栏 -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 3v18h18"></path>
+            <path d="M7 14l4-4 3 3 5-6"></path>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1 class="brand-title">X 推文流量工作台</h1>
+            <span id="app-version" class="version-pill">v2</span>
+          </div>
+          <p class="brand-subtitle">默认口径：最近 N 条原创主帖严格平均浏览量（排除转发、引用与回复）</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="live-status-pill" class="live-status-pill is-idle" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="live-status-text">就绪</span>
+        </div>
+        <button type="button" id="btn-top-history" class="btn btn-ghost btn-sm" title="切换到历史记录">
+          历史记录
+          <span id="history-count-pill" class="count-chip">0</span>
+        </button>
+        <button type="button" id="btn-shutdown" class="btn btn-danger-ghost btn-sm" title="安全退出本地服务">
+          退出工具
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- 全局提示条（如缺失会话令牌或连接异常） -->
+  <div id="global-alert" class="global-alert hidden" role="alert">
+    <div class="global-alert-inner">
+      <span id="global-alert-text"></span>
+      <button type="button" id="btn-global-alert-close" class="icon-btn" aria-label="关闭提示">&times;</button>
+    </div>
+  </div>
+
+  <!-- 主工作台 -->
+  <main class="workspace">
+    <!-- 左侧栏：批量输入、设置、任务队列与历史记录 -->
+    <aside class="sidebar">
+      <!-- 新建抓取卡片 -->
+      <section class="card setup-card" aria-labelledby="setup-heading">
+        <div class="card-header">
+          <h2 id="setup-heading" class="card-title">新建批量抓取</h2>
+          <div class="header-actions">
+            <input type="file" id="txt-file-input" accept=".txt,.csv,text/plain" class="sr-only">
+            <button type="button" id="btn-import-txt" class="btn btn-secondary btn-xs">导入 TXT</button>
+            <button type="button" id="btn-clear-input" class="btn btn-ghost btn-xs">清空</button>
+          </div>
+        </div>
+
+        <div class="card-body">
+          <div class="form-group">
+            <div class="label-row">
+              <label for="profiles-input" class="field-label">账号主页或用户名（每行一个）</label>
+              <span id="input-line-count" class="field-hint">0 行</span>
+            </div>
+            <div id="dropzone-wrap" class="textarea-wrap">
+              <textarea
+                id="profiles-input"
+                class="profiles-textarea"
+                rows="6"
+                spellcheck="false"
+                placeholder="每行输入一个主页链接或用户名，例如：&#10;https://x.com/KylieHopkinsX&#10;@username&#10;&#10;支持直接拖入本地 .txt 文件（仅在浏览器本地读取）"
+              ></textarea>
+            </div>
+          </div>
+
+          <!-- 输入预检区 -->
+          <div id="preview-box" class="preview-box hidden" aria-live="polite">
+            <div class="preview-summary">
+              <div class="preview-metrics">
+                <span class="preview-chip chip-valid">有效 <strong id="preview-valid-count">0</strong></span>
+                <span class="preview-chip chip-dup hidden" id="preview-dup-chip">去重 <strong id="preview-dup-count">0</strong></span>
+                <span class="preview-chip chip-invalid hidden" id="preview-invalid-chip">无效 <strong id="preview-invalid-count">0</strong></span>
+              </div>
+              <button type="button" id="btn-toggle-preview-detail" class="link-btn hidden">查看详情</button>
+            </div>
+            <p id="preview-note" class="preview-note hidden"></p>
+            <div id="preview-detail" class="preview-detail hidden"></div>
+          </div>
+
+          <!-- 样本条数 N -->
+          <div class="form-group">
+            <div class="label-row">
+              <label for="count-input" class="field-label">每账号统计条数 (N)</label>
+              <span id="count-range-hint" class="field-hint">1 – 200 条</span>
+            </div>
+            <div class="count-controls">
+              <div class="quick-pills" role="group" aria-label="快捷条数">
+                <button type="button" class="quick-pill is-active" data-count="10">10</button>
+                <button type="button" class="quick-pill" data-count="20">20</button>
+                <button type="button" class="quick-pill" data-count="50">50</button>
+                <button type="button" class="quick-pill" data-count="100">100</button>
+              </div>
+              <input
+                type="number"
+                id="count-input"
+                class="input count-number-input"
+                min="1"
+                max="200"
+                step="1"
+                value="10"
+                aria-label="自定义每账号条数"
+              >
+            </div>
+            <p class="field-caption">按真实发布时间倒序取最近 <strong id="caption-n">10</strong> 条原创主帖，全部核实后计算严格均值。</p>
+          </div>
+
+          <!-- 保存目录 -->
+          <div class="form-group">
+            <label for="output-root-input" class="field-label">本地保存目录</label>
+            <div class="dir-row">
+              <input
+                type="text"
+                id="output-root-input"
+                class="input dir-input"
+                placeholder="默认使用本地数据目录"
+              >
+              <button type="button" id="btn-choose-folder" class="btn btn-secondary btn-sm">选择目录</button>
+            </div>
+          </div>
+
+          <!-- 提交操作 -->
+          <div class="submit-row">
+            <button type="button" id="btn-preview-manual" class="btn btn-secondary">预检名单</button>
+            <button type="button" id="btn-start-job" class="btn btn-primary btn-grow">开始抓取</button>
+          </div>
+          <p id="start-blocked-hint" class="blocked-hint hidden"></p>
+        </div>
+      </section>
+
+      <!-- 任务队列 / 历史记录切换卡片 -->
+      <section class="card rail-card" aria-label="任务队列与历史记录">
+        <div class="rail-tabs" role="tablist">
+          <button
+            type="button"
+            id="tab-queue"
+            class="rail-tab is-active"
+            role="tab"
+            aria-selected="true"
+            aria-controls="panel-queue"
+          >
+            <span>任务队列</span>
+            <span id="queue-badge" class="tab-badge hidden">0</span>
+          </button>
+          <button
+            type="button"
+            id="tab-history"
+            class="rail-tab"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-history"
+          >
+            <span>历史批次</span>
+            <span id="history-badge" class="tab-badge">0</span>
+          </button>
+        </div>
+
+        <!-- 队列面板 -->
+        <div id="panel-queue" class="rail-panel" role="tabpanel" aria-labelledby="tab-queue">
+          <div id="queue-summary" class="queue-summary hidden">
+            <div class="queue-summary-top">
+              <div class="queue-summary-title">
+                <span id="queue-job-label" class="mono-text"></span>
+                <span id="queue-status-badge" class="badge"></span>
+              </div>
+              <div class="queue-summary-actions">
+                <button type="button" id="btn-queue-cancel" class="btn btn-danger-ghost btn-xs hidden">取消</button>
+                <button type="button" id="btn-queue-retry" class="btn btn-secondary btn-xs hidden">仅重试失败</button>
+              </div>
+            </div>
+            <p id="queue-message" class="queue-message"></p>
+            <div class="progress-track" aria-hidden="true">
+              <div id="queue-progress-bar" class="progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div id="queue-list" class="queue-list"></div>
+          <div id="queue-empty" class="mini-empty">
+            当前没有选中任务。发起批量抓取后，这里将实时显示每个账号的发现与核实进度。
+          </div>
+        </div>
+
+        <!-- 历史面板 -->
+        <div id="panel-history" class="rail-panel hidden" role="tabpanel" aria-labelledby="tab-history">
+          <div class="history-toolbar">
+            <span class="field-hint">本地保存的批次记录</span>
+            <button type="button" id="btn-refresh-history" class="link-btn">刷新</button>
+          </div>
+          <div id="history-list" class="history-list"></div>
+          <div id="history-empty" class="mini-empty hidden">
+            暂无本地历史记录。完成抓取后将自动归档到这里。
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- 右侧主区：结果与分析 -->
+    <section class="main-content" aria-label="结果与分析">
+      <!-- 空态（无任何选中任务时展示，不使用假数据） -->
+      <div id="empty-workspace" class="card empty-workspace">
+        <div class="empty-illustration" aria-hidden="true">
+          <svg viewBox="0 0 88 88" width="72" height="72" fill="none">
+            <rect x="10" y="14" width="68" height="60" rx="12" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="2"></rect>
+            <rect x="20" y="26" width="22" height="6" rx="3" fill="#93C5FD"></rect>
+            <rect x="52" y="26" width="16" height="6" rx="3" fill="#60A5FA"></rect>
+            <line x1="20" y1="40" x2="68" y2="40" stroke="#DBEAFE" stroke-width="2"></line>
+            <rect x="20" y="48" width="26" height="6" rx="3" fill="#CBD5E1"></rect>
+            <rect x="54" y="48" width="14" height="6" rx="3" fill="#93C5FD"></rect>
+            <rect x="20" y="60" width="20" height="6" rx="3" fill="#CBD5E1"></rect>
+            <rect x="50" y="60" width="18" height="6" rx="3" fill="#60A5FA"></rect>
+          </svg>
+        </div>
+        <h2 class="empty-title">尚未选择或运行抓取批次</h2>
+        <p class="empty-desc">
+          在左侧粘贴 X 主页链接或导入 TXT 名单，点击「开始抓取」即可统计每个账号最近 N 条原创主帖的平均浏览量。
+        </p>
+        <div class="empty-rules">
+          <div class="empty-rule-item">
+            <strong>严格原创口径</strong>
+            <span>自动排除纯转发、引用转发与回复；旧置顶按真实发布时间排序，不挤占最新名额。</span>
+          </div>
+          <div class="empty-rule-item">
+            <strong>完整核实才出均值</strong>
+            <span>全部 N 条完成原帖身份与浏览量核实才计算总和 ÷ N，缺数标「不完整」，不以更老帖子替代。</span>
+          </div>
+          <div class="empty-rule-item">
+            <strong>首页精简、明细可展开</strong>
+            <span>首页默认仅呈现账号与严格均值两列，点击任一账号即可展开全文、来源证据与高级分析图表。</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 选中任务视图 -->
+      <div id="job-workspace" class="job-workspace hidden">
+        <!-- 批次头部卡片 -->
+        <section class="card job-header-card">
+          <div class="job-header-main">
+            <div class="job-title-block">
+              <div class="job-title-row">
+                <h2 id="job-title" class="job-title">批次详情</h2>
+                <span id="job-status-badge" class="badge"></span>
+                <span id="job-count-pill" class="meta-pill"></span>
+              </div>
+              <div class="job-meta-row">
+                <span id="job-created-at"></span>
+                <span class="meta-sep">·</span>
+                <span id="job-accounts-progress"></span>
+                <span class="meta-sep">·</span>
+                <span id="job-output-dir" class="mono-path"></span>
+              </div>
+            </div>
+
+            <div class="job-actions">
+              <button type="button" id="btn-job-cancel" class="btn btn-danger-ghost btn-sm hidden">取消任务</button>
+              <button type="button" id="btn-job-retry" class="btn btn-secondary btn-sm hidden">仅重试未完整</button>
+              <button type="button" id="btn-open-folder" class="btn btn-secondary btn-sm">打开目录</button>
+              <div class="dropdown" id="export-dropdown">
+                <button
+                  type="button"
+                  id="btn-export-toggle"
+                  class="btn btn-secondary btn-sm"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
+                >
+                  导出结果 ▾
+                </button>
+                <div id="export-menu" class="dropdown-menu hidden" role="menu">
+                  <button type="button" class="dropdown-item" role="menuitem" data-format="summary.csv">
+                    <strong>账号均值汇总</strong>
+                    <span>summary.csv</span>
+                  </button>
+                  <button type="button" class="dropdown-item" role="menuitem" data-format="all_posts.csv">
+                    <strong>全部帖子明细</strong>
+                    <span>all_posts.csv</span>
+                  </button>
+                  <button type="button" class="dropdown-item" role="menuitem" data-format="report.html">
+                    <strong>网页报告与明细</strong>
+                    <span>report.html</span>
+                  </button>
+                  <button type="button" class="dropdown-item" role="menuitem" data-format="batch.json">
+                    <strong>完整原始数据</strong>
+                    <span>batch.json</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="job-live-banner" class="job-live-banner hidden">
+            <div class="job-live-text">
+              <span class="spinner" aria-hidden="true"></span>
+              <span id="job-live-message"></span>
+            </div>
+            <div class="progress-track">
+              <div id="job-progress-bar" class="progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 默认两列均值表卡片 -->
+        <section class="card results-card" aria-labelledby="results-table-heading">
+          <div class="results-toolbar">
+            <div class="results-title-wrap">
+              <h3 id="results-table-heading" class="card-title">原创帖平均浏览量</h3>
+              <span id="results-filter-summary" class="field-hint"></span>
+            </div>
+
+            <div class="results-controls">
+              <input
+                type="search"
+                id="account-search-input"
+                class="input input-sm search-input"
+                placeholder="搜索账号…"
+                aria-label="按账号名称筛选"
+              >
+              <select id="account-status-filter" class="select select-sm" aria-label="按状态筛选">
+                <option value="all">全部状态</option>
+                <option value="complete">仅完整均值</option>
+                <option value="incomplete">不完整 / 失败</option>
+                <option value="active">排队 / 进行中</option>
+              </select>
+              <select id="account-sort-select" class="select select-sm" aria-label="排序方式">
+                <option value="default">默认顺序</option>
+                <option value="avg_desc">平均浏览：高 → 低</option>
+                <option value="avg_asc">平均浏览：低 → 高</option>
+                <option value="name_asc">账号名：A → Z</option>
+              </select>
+              <button type="button" id="btn-toggle-compare" class="btn btn-ghost btn-sm hidden">
+                多账号对比
+              </button>
+            </div>
+          </div>
+
+          <!-- 可折叠多账号对比区（>=2 账号时可展开） -->
+          <div id="compare-section" class="compare-section hidden">
+            <div class="compare-header">
+              <div>
+                <h4 class="sub-section-title">多账号横向对比（高级视图）</h4>
+                <p class="sub-section-note">
+                  仅对完整核实账号绘制严格均值柱条；不同账号发帖频率与时间跨度不同，对比数据仅供参考。
+                </p>
+              </div>
+              <button type="button" id="btn-close-compare" class="link-btn">收起对比</button>
+            </div>
+            <div id="compare-chart-host" class="chart-host"></div>
+            <div id="compare-table-host" class="compare-table-wrap"></div>
+          </div>
+
+          <!-- 默认核心两列表 -->
+          <div class="table-scroll">
+            <table class="summary-table" id="summary-table">
+              <thead>
+                <tr>
+                  <th scope="col" class="col-account">账号</th>
+                  <th scope="col" class="col-mean" id="col-mean-header">最近 10 条原创帖平均浏览量</th>
+                </tr>
+              </thead>
+              <tbody id="summary-tbody"></tbody>
+            </table>
+          </div>
+
+          <div id="table-empty-filter" class="mini-empty hidden">
+            没有符合当前筛选条件的账号。
+          </div>
+
+          <div class="results-footnote">
+            点击任意账号行可展开最近 <span id="footnote-n">10</span> 条原创主帖详情、来源核实信息及高级分析图表。未知指标显示「— / 不完整」，已确认的 0 浏览保留为 0。
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <!-- 悬浮图表提示框（纯 textContent 渲染） -->
+  <div id="chart-tooltip" class="chart-tooltip hidden" role="tooltip"></div>
+
+  <!-- Toast 容器 -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- 退出确认弹窗 -->
+  <div id="shutdown-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="shutdown-modal-title">
+    <div class="modal-card">
+      <h3 id="shutdown-modal-title" class="modal-title">确认退出本地工具？</h3>
+      <p id="shutdown-modal-desc" class="modal-desc">
+        退出后将关闭本机后台抓取服务，已保存的结果会保留在本地目录中。
+      </p>
+      <div id="shutdown-active-warning" class="modal-warning hidden">
+        检测到当前仍有正在运行的抓取任务。若现在退出，未完成的任务将被取消并保存已取得的部分结果。
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="btn-shutdown-cancel" class="btn btn-secondary">继续使用</button>
+        <button type="button" id="btn-shutdown-confirm" class="btn btn-danger">确认退出</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 已退出遮罩 -->
+  <div id="shutdown-done-overlay" class="shutdown-overlay hidden" role="alertdialog" aria-modal="true">
+    <div class="shutdown-overlay-card">
+      <div class="shutdown-check" aria-hidden="true">✓</div>
+      <h2>本地服务已安全退出</h2>
+      <p>所有已保存的抓取结果和导出文件均保留在您的本地目录中。现在可以直接关闭此浏览器标签页。</p>
+    </div>
+  </div>
+
+  <script src="charts.js" defer></script>
+  <script src="app.js" defer></script>
+</body>
+</html>

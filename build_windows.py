@@ -1,0 +1,87 @@
+"""Build with the already installed interpreter and PyInstaller; never install packages."""
+from pathlib import Path
+import importlib.metadata
+import shutil
+import subprocess
+import sys
+import zipfile
+
+ROOT = Path(__file__).resolve().parent
+VERSION = "2.0.0"
+
+
+def main():
+    if sys.platform != "win32":
+        raise SystemExit("本构建入口仅用于Windows；Mac不属于当前交付。")
+    importlib.metadata.version("pyinstaller")
+    for name in ("index.html", "style.css", "app.js", "charts.js"):
+        if not (ROOT / "web_assets" / name).is_file():
+            raise SystemExit("缺少界面资源：" + name)
+    dist_root = ROOT / "dist" / ("Windows-" + VERSION)
+    output = dist_root / "XPostTraffic"
+    dist_root.mkdir(parents=True, exist_ok=True)
+    if (output / "data").exists() and any(p.is_file() for p in (output / "data").rglob("*")):
+        raise SystemExit("构建目录含已有用户data，请先将整份便携目录复制到安全位置后再构建，避免覆盖记录。")
+    work = ROOT / "build" / "windows"
+    work.mkdir(parents=True, exist_ok=True)
+    icon = work / "app.ico"
+    from PIL import Image, ImageDraw
+    image = Image.new("RGBA", (256, 256), (37, 99, 235, 255))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((28, 28, 228, 228), radius=40, outline="white", width=8)
+    draw.line([(61, 185), (61, 72)], fill="white", width=12)
+    draw.line([(61, 185), (190, 185)], fill="white", width=12)
+    draw.line([(84, 151), (116, 118), (143, 139), (188, 86)], fill="white", width=13)
+    image.save(icon, sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+    args = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--onedir", "--windowed", "--noupx",
+            "--name", "XPostTraffic", "--icon", str(icon), "--distpath", str(dist_root),
+            "--workpath", str(work / "work"), "--specpath", str(work),
+            "--add-data", str(ROOT / "web_assets") + ";web_assets", "--collect-data", "certifi"]
+    for module in ("numpy", "pandas", "scipy", "torch", "tensorflow", "matplotlib", "IPython", "pytest",
+                   "notebook", "cv2", "sklearn", "lxml", "html5lib"):
+        args += ["--exclude-module", module]
+    args.append(str(ROOT / "app.py"))
+    subprocess.run(args, cwd=ROOT, check=True)
+    instructions = """X 推文流量工作台 2.0.0（Windows 64位）
+
+解压完整便携包，双击文件夹内的 XPostTraffic.exe，系统浏览器会自动打开本机工作台。
+请保留旁边的 _internal 运行库目录；无需安装Python。抓取需要网络能够访问X和公开镜像。
+
+粘贴多个主页（每行一个），默认抓每账号最近10条原创主帖。
+排除纯转发、引用转发和回复。全部N条核实后才显示平均浏览量。
+可自定义N=1–200，点击账号展开明细及高级分析。
+
+结果默认在程序旁 data/results，历史在 data/jobs；请解压到自己可写的本机目录，也可在界面另选结果目录。
+批次保存 summary.csv、all_posts.csv、report.html、batch.json，以及每账号明细和原始网页证据。
+在界面点击“退出工具”结束本机服务；关闭浏览器标签页不会取消正在进行的抓取。
+此版本使用便携目录形式，不依赖单文件程序的临时解包步骤。
+程序未签名；本项目未申请签名证书。
+
+公开镜像可能缓存或失效，原帖可能限流或要求登录；工具会标注失败与不完整，不补零。
+MacBook版留待后续处理，本exe不能在macOS上直接运行。
+"""
+    (output / "快速使用.txt").write_text(instructions, encoding="utf-8-sig")
+    licenses = output / "licenses"
+    licenses.mkdir(exist_ok=True)
+    for name in ("beautifulsoup4", "soupsieve", "certifi", "pyinstaller", "altgraph", "packaging", "typing_extensions"):
+        try:
+            distribution = importlib.metadata.distribution(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        for file in distribution.files or []:
+            if any(word in file.name.lower() for word in ("license", "copying")):
+                source = distribution.locate_file(file)
+                if source.is_file():
+                    target = licenses / (name + "-" + file.name)
+                    shutil.copyfile(source, target)
+    archive = ROOT / "dist" / ("XPostTraffic-Windows-" + VERSION + "-portable.zip")
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as stream:
+        for path in output.rglob("*"):
+            if path.is_file() and "data" not in path.relative_to(output).parts:
+                stream.write(path, path.relative_to(output.parent))
+    print("Executable:", output / "XPostTraffic.exe")
+    print("Archive:", archive)
+
+
+if __name__ == "__main__":
+    main()

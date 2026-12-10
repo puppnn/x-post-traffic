@@ -1,0 +1,22 @@
+__pycache__/
+results/
+runtime/
+build/
+dist/
+test-artifacts/
+data/
+.venv/
+.DS_Store
+.env
+.env.*
+*.log
+*.pyc
+# Local-only historical evidence and project notes; never publish collected posts.
+tests/fixtures/
+tests/test_collector.py
+tests/browser_smoke.py
+tests/packaged_smoke.py
+PROGRESS.md
+docs/PLAN-v2.md
+docs/UI-CONTRACT.md
+打开工具.cmd

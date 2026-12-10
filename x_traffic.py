@@ -1,0 +1,497 @@
+"""Public X post traffic collector. No login, credentials or paid API required."""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import csv
+import datetime as dt
+import json
+import re
+import statistics
+import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Callable
+
+from bs4 import BeautifulSoup
+
+BEIJING = dt.timezone(dt.timedelta(hours=8))
+ROOT = Path(__file__).resolve().parent
+MIRRORS = ("https://nitter.gq",)
+ALLOWED_HOSTS = {"x.com", "twitter.com", "www.x.com", "www.twitter.com", "nitter.gq"}
+MAX_BYTES = 6_000_000
+METRICS = ("views", "likes", "reposts", "replies", "quotes", "bookmarks")
+NETWORK_ERRORS = (urllib.error.URLError, TimeoutError, OSError, ValueError)
+
+
+class CollectorError(Exception):
+    """An actionable fetch, input or parsing failure."""
+
+
+def now() -> str:
+    return dt.datetime.now(BEIJING).isoformat(timespec="seconds")
+
+
+def normalize_profile(value: str) -> str:
+    value = value.strip()
+    if re.fullmatch(r"@?[A-Za-z0-9_]{1,15}", value):
+        name = value.lstrip("@")
+    else:
+        try:
+            url = urllib.parse.urlsplit(value if "://" in value else "https://" + value)
+            port = url.port
+        except ValueError as exc:
+            raise CollectorError("主页链接格式不正确。") from exc
+        if (url.scheme not in {"https", "http"} or url.username or url.password
+                or url.hostname not in {"x.com", "www.x.com", "twitter.com", "www.twitter.com",
+                                        "mobile.twitter.com", "m.twitter.com"} or port):
+            raise CollectorError("请输入 x.com / twitter.com 主页链接，或 @用户名。")
+        parts = url.path.strip("/").split("/")
+        if len(parts) != 1 or not re.fullmatch(r"[A-Za-z0-9_]{1,15}", parts[0]):
+            raise CollectorError("需要账号主页链接，例如 https://x.com/KylieHopkinsX。")
+        name = parts[0]
+    if name.lower() in {"home", "explore", "search", "settings", "intent", "login", "i", "messages"}:
+        raise CollectorError("这个地址是 X 功能页面，请输入账号主页。")
+    return name
+
+
+def snowflake_time(post_id: str) -> str:
+    milliseconds = (int(post_id) >> 22) + 1288834974657
+    return dt.datetime.fromtimestamp(milliseconds / 1000, BEIJING).isoformat(timespec="seconds")
+
+
+def number(value) -> int | None:
+    """Unknown values stay unknown; blank visible counters mean zero."""
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    text = str(value).strip().replace(",", "")
+    if not text:
+        return 0
+    return int(text) if re.fullmatch(r"\d+", text) else None
+
+
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        destination = urllib.parse.urlsplit(newurl)
+        if destination.scheme != "https" or destination.hostname not in ALLOWED_HOSTS:
+            raise CollectorError("网页重定向到了预期站点以外，已停止该请求。")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_html(url: str, timeout: float = 15) -> str:
+    target = urllib.parse.urlsplit(url)
+    if target.scheme != "https" or target.hostname not in ALLOWED_HOSTS:
+        raise CollectorError("不支持的抓取地址。")
+    request = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0", "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    try:
+        # One opener per call: concurrent requests do not share mutable session state.
+        with urllib.request.build_opener(SafeRedirect()).open(request, timeout=timeout) as response:
+            raw = response.read(MAX_BYTES + 1)
+            if len(raw) > MAX_BYTES:
+                raise CollectorError("页面体积超过安全上限。")
+            return raw.decode(response.headers.get_content_charset() or "utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        hint = {403: "访问被拒绝", 404: "账号/帖子不存在或不可公开访问",
+                429: "请求被限流，请稍后再试", 451: "此网络无法访问"}.get(exc.code, "站点返回错误")
+        raise CollectorError(f"{target.hostname}：HTTP {exc.code}，{hint}。") from exc
+    except NETWORK_ERRORS as exc:
+        # Avoid echoing arbitrary response bodies, proxy URLs or local environment details.
+        raise CollectorError(f"{target.hostname}：网络连接失败或超时（{type(exc).__name__}）。") from exc
+
+
+def native_payloads(html: str):
+    """Decode JSON literals, never execute scripts found in public pages."""
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'kind\s*:\s*["\']Result\.Ok["\']\s*,\s*value\s*:', html):
+        try:
+            value, _ = decoder.raw_decode(html[match.end():].lstrip())
+            yield json.loads(value) if isinstance(value, str) else value
+        except (json.JSONDecodeError, TypeError):
+            continue
+
+
+def walk_dicts(value):
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from walk_dicts(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from walk_dicts(child)
+
+
+def native_post(tweet: dict, username: str) -> dict | None:
+    legacy = tweet.get("legacy") or {}
+    details = tweet.get("details") or legacy
+    author = tweet.get("core", {}).get("user_results", {}).get("result", {})
+    author_core = author.get("core") or author.get("legacy") or {}
+    handle = author_core.get("screen_name", "")
+    post_id = tweet.get("rest_id")
+    if not post_id or not str(post_id).isdigit() or handle.lower() != username.lower():
+        return None
+    counts = tweet.get("counts") or legacy
+    created = details.get("created_at_ms")
+    timestamp = (dt.datetime.fromtimestamp(created / 1000, BEIJING).isoformat(timespec="seconds")
+                 if created else snowflake_time(str(post_id)))
+    note = tweet.get("note_tweet", {}).get("note_tweet_results", {}).get("result", {})
+    return {
+        "post_id": str(post_id), "username": handle,
+        "url": f"https://x.com/{handle}/status/{post_id}",
+        "published_at": timestamp, "text": note.get("text") or details.get("full_text", ""),
+        "views": number((tweet.get("views") or {}).get("count")),
+        "likes": number(counts.get("favorite_count")),
+        "reposts": number(counts.get("retweet_count")),
+        "replies": number(counts.get("reply_count")),
+        "quotes": number(counts.get("quote_count")),
+        "bookmarks": number(counts.get("bookmark_count")),
+        "is_reply": bool(details.get("in_reply_to_status_id_str") or
+                         details.get("in_reply_to_status_id") or
+                         legacy.get("in_reply_to_status_id_str") or
+                         (tweet.get("reply_to_results") or {}).get("rest_id")),
+        "is_repost": bool(legacy.get("retweeted_status_result") or tweet.get("retweeted_status_result")),
+        "is_quote": bool(tweet.get("quoted_tweet_results") or tweet.get("quoted_status_result") or
+                         legacy.get("is_quote_status") or legacy.get("quoted_status_id_str") or
+                         details.get("quoted_status_id_str")),
+        "classification_verified": bool(tweet.get("counts") or "favorite_count" in legacy),
+        "pinned": False,
+    }
+
+
+def parse_native_post(html: str, username: str, post_id: str) -> dict:
+    for payload in native_payloads(html):
+        for node in walk_dicts(payload):
+            if node.get("__typename") == "Tweet" and node.get("rest_id") == post_id:
+                if not node.get("counts") and "favorite_count" not in node.get("legacy", {}):
+                    continue  # A partial reference is not a verified metric snapshot.
+                post = native_post(node, username)
+                if post is not None:
+                    return post
+    raise CollectorError("原帖未返回可解析的公开数据（可能要求登录或页面结构改变）。")
+
+
+def parse_native_timeline(html: str, username: str) -> list[dict]:
+    posts = {}
+    for payload in native_payloads(html):
+        for instruction in walk_dicts(payload):
+            kind = instruction.get("__typename")
+            if kind not in {"TimelinePinEntry", "TimelineAddEntries"}:
+                continue
+            entries = [instruction["entry"]] if kind == "TimelinePinEntry" else instruction.get("entries", [])
+            for entry in entries:
+                # TimelineTweet containers only: never treat a nested quoted post as a separate entry.
+                for content in walk_dicts(entry.get("content", {})):
+                    if content.get("__typename") != "TimelineTweet":
+                        continue
+                    tweet = (content.get("tweet_results") or {}).get("result", {})
+                    if tweet.get("__typename") == "TweetWithVisibilityResults":
+                        tweet = tweet.get("tweet", {})
+                    post = native_post(tweet, username)
+                    if post:
+                        post["pinned"] = kind == "TimelinePinEntry"
+                        posts[post["post_id"]] = post
+    return sorted(posts.values(), key=lambda p: int(p["post_id"]), reverse=True)
+
+
+def parse_mirror_timeline(html: str, username: str) -> tuple[list[dict], str | None]:
+    soup = BeautifulSoup(html, "html.parser")
+    posts = {}
+    for item in soup.select(".timeline-item"):
+        link = item.select_one("a.tweet-link")
+        if not link or item.select_one(".retweet-header"):
+            continue
+        match = re.fullmatch(r"/([A-Za-z0-9_]{1,15})/status/(\d+)(?:#.*)?", link.get("href", ""))
+        if not match or match[1].lower() != username.lower():
+            continue
+        classes = item.get("class", [])
+        content = item.select_one(".tweet-content")
+        if not content:
+            continue
+        post = {
+            "post_id": match[2], "username": match[1],
+            "url": f"https://x.com/{match[1]}/status/{match[2]}",
+            "published_at": snowflake_time(match[2]),
+            "text": content.get_text(" ", strip=True),
+            "is_reply": bool(item.select_one(".replying-to")) or any(
+                c in classes for c in ("thread-middle", "thread-last")),
+            "is_repost": False, "pinned": bool(item.select_one(".pinned")),
+            "is_quote": bool(item.select_one(".quote, .quote-link, .quote-unavailable")),
+            "classification_verified": False,
+            "quotes": None, "bookmarks": None,
+        }
+        for metric, icon_class in (("views", "icon-views"), ("likes", "icon-heart"),
+                                   ("reposts", "icon-retweet"), ("replies", "icon-comment")):
+            icon = item.select_one(".tweet-stats ." + icon_class)
+            post[metric] = number(icon.parent.get_text(" ", strip=True)) if icon else None
+        posts[post["post_id"]] = post
+    next_link = soup.select_one(".show-more a[href*='cursor=']")
+    return sorted(posts.values(), key=lambda p: int(p["post_id"]), reverse=True), (
+        next_link.get("href") if next_link else None)
+
+
+def collapsed_threads(html: str, username: str) -> list[str]:
+    """Find thread roots whose middle replies were hidden by the public timeline."""
+    soup = BeautifulSoup(html, "html.parser")
+    roots = []
+    for more in soup.select("a.more-replies-text"):
+        for item in more.find_all_previous("div", class_="timeline-item"):
+            if "thread-first" not in item.get("class", []):
+                continue
+            link = item.select_one("a.tweet-link")
+            href = link.get("href", "") if link else ""
+            match = re.fullmatch(r"/([A-Za-z0-9_]{1,15})/status/(\d+)(?:#.*)?", href)
+            if match and match[1].lower() == username.lower():
+                roots.append(f"/{username}/status/{match[2]}")
+            break
+    return list(dict.fromkeys(roots))
+
+
+def make_summary(posts: list[dict]) -> dict:
+    result = {"post_count": len(posts), "verified_posts": sum(p.get("source") == "x_original" for p in posts)}
+    for metric in METRICS:
+        values = [p[metric] for p in posts if p.get(metric) is not None]
+        result[metric + "_known_count"] = len(values)
+        result[metric + "_total"] = sum(values) if values else None
+    views = [p["views"] for p in posts if p.get("views") is not None]
+    result["views_mean"] = statistics.mean(views) if views else None
+    result["views_median"] = statistics.median(views) if views else None
+    return result
+
+
+def collect(profile: str, count: int = 10, include_replies: bool = False,
+            output_root: Path | None = None, progress: Callable[[str], None] = print,
+            cancel: threading.Event | None = None) -> dict:
+    username = normalize_profile(profile)
+    if not 1 <= count <= 50:
+        raise CollectorError("抓取数量应为 1–50。")
+    cancel = cancel or threading.Event()
+    stamp = dt.datetime.now(BEIJING).strftime("%Y%m%d_%H%M%S_%f")
+    run_dir = (output_root or ROOT / "results") / f"{username}_{stamp}"
+    evidence = run_dir / "evidence"
+    evidence.mkdir(parents=True, exist_ok=False)
+    warnings, sources = [], []
+    candidates = {}
+    started = now()
+
+    def eligible(post):
+        return not post["is_repost"] and (include_replies or not post["is_reply"])
+
+    def check_cancel():
+        if cancel.is_set():
+            raise CollectorError("抓取已取消；已保存的证据保留。")
+
+    progress(f"正在读取 @{username} 的 X 主页…")
+    for host in ("x.com", "twitter.com"):
+        check_cancel()
+        try:
+            source = f"https://{host}/{username}"
+            html = fetch_html(source)
+            filename = f"profile_{host}.html"
+            (evidence / filename).write_text(html, encoding="utf-8")
+            found = parse_native_timeline(html, username)
+            if not found:
+                raise CollectorError("主页未返回公开时间线。")
+            sources.append({"url": source, "fetched_at": now(), "evidence": f"evidence/{filename}"})
+            for post in found:
+                post.update(source="x_profile", fetched_at=now())
+                candidates[post["post_id"]] = post
+            break
+        except CollectorError as exc:
+            warnings.append(str(exc))
+
+    # Anonymous X profiles can expose only a handful of entries. Mirrors supply pagination.
+    mirror_ok = False
+    reply_coverage_ok = True
+    expanded_threads = set()
+    for mirror in MIRRORS:
+        page_url = mirror + "/" + username + ("/with_replies" if include_replies else "")
+        seen_urls = set()
+        for page in range(1, 7):
+            check_cancel()
+            if page_url in seen_urls:
+                break
+            seen_urls.add(page_url)
+            progress(f"正在读取公开时间线，第 {page} 页…")
+            try:
+                html = fetch_html(page_url)
+                filename = f"timeline_{page}.html"
+                (evidence / filename).write_text(html, encoding="utf-8")
+                found, next_href = parse_mirror_timeline(html, username)
+                if not found:
+                    raise CollectorError("公开镜像未返回帖子，可能不可用、账号受保护或正在验证访问。")
+                if include_replies:
+                    cutoff_posts = sorted((p for p in found if not p["pinned"]),
+                                          key=lambda p: int(p["post_id"]), reverse=True)[:count]
+                    cutoff = int(cutoff_posts[-1]["post_id"]) if len(cutoff_posts) == count else 0
+                    for thread in collapsed_threads(html, username):
+                        if thread in expanded_threads or int(thread.rsplit("/", 1)[1]) < cutoff:
+                            continue
+                        check_cancel()
+                        expanded_threads.add(thread)
+                        progress("正在展开帖子串中被折叠的回复…")
+                        try:
+                            thread_html = fetch_html(mirror + thread)
+                            thread_posts, _ = parse_mirror_timeline(thread_html, username)
+                            if not thread_posts:
+                                raise CollectorError("折叠回复未能展开。")
+                            thread_filename = f"thread_{thread.rsplit('/', 1)[1]}.html"
+                            (evidence / thread_filename).write_text(thread_html, encoding="utf-8")
+                            sources.append({"url": mirror + thread, "fetched_at": now(),
+                                            "evidence": "evidence/" + thread_filename})
+                            for thread_post in thread_posts:
+                                thread_post["discovery_evidence"] = "evidence/" + thread_filename
+                            found.extend(thread_posts)
+                        except CollectorError as exc:
+                            warnings.append(str(exc))
+                            reply_coverage_ok = False
+                fetched = now()
+                sources.append({"url": page_url, "fetched_at": fetched, "evidence": f"evidence/{filename}"})
+                mirror_ok = True
+                for post in found:
+                    post.update(source="mirror", fetched_at=fetched, evidence=f"evidence/{filename}")
+                    old = candidates.get(post["post_id"])
+                    if old:
+                        post["pinned"] = post["pinned"] or old["pinned"]
+                    candidates[post["post_id"]] = post
+                enough = sum(eligible(p) and not p["pinned"] for p in candidates.values()) >= count
+                if enough or not next_href:
+                    break
+                next_url = urllib.parse.urljoin(mirror, next_href)
+                parsed = urllib.parse.urlsplit(next_url)
+                if parsed.hostname != urllib.parse.urlsplit(mirror).hostname or parsed.path.rstrip("/") not in {
+                    "/" + username, "/" + username + "/with_replies"}:
+                    raise CollectorError("镜像分页地址异常，已停止分页。")
+                page_url = next_url
+            except CollectorError as exc:
+                warnings.append(str(exc))
+                break
+        if mirror_ok:
+            break
+
+    selected = sorted((p for p in candidates.values() if eligible(p)),
+                      key=lambda p: int(p["post_id"]), reverse=True)[:count]
+    if not selected:
+        raise CollectorError("没有取得可用推文。可能是受保护账号、登录限制或公开镜像不可用；没有生成虚假数据。")
+    progress(f"已找到 {len(selected)} 条，正在逐条核实 X 原帖…")
+
+    def verify(post):
+        if cancel.is_set():
+            return post
+        try:
+            html = fetch_html(post["url"])
+            filename = "post_" + post["post_id"] + ".html"
+            (evidence / filename).write_text(html, encoding="utf-8")
+            original = parse_native_post(html, username, post["post_id"])
+            if original["is_reply"] and not include_replies:
+                post["exclude_after_verification"] = True
+            post["discovery_snapshot"] = {key: post.get(key) for key in METRICS}
+            post.update(original)
+            post.update(source="x_original", fetched_at=now(), evidence="evidence/" + filename)
+        except CollectorError as exc:
+            post["verification_error"] = str(exc)
+        return post
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        posts = list(executor.map(verify, selected))
+    check_cancel()
+    posts = [p for p in posts if not p.get("exclude_after_verification")]
+    if any(p["source"] != "x_original" for p in posts):
+        warnings.append("部分帖子未通过原帖核实；对应行保留发现时的数据，来源已逐条标明。")
+    if len(posts) < count:
+        warnings.append(f"仅取得 {len(posts)}/{count} 条，结果不完整。")
+    if not mirror_ok:
+        warnings.append("公开分页时间线不可用：只能报告 X 主页可见帖子，无法确认覆盖最近全部帖子。")
+    warnings.append("公开时间线可能有缓存；原帖核实仅证明该帖当次指标，不保证镜像与登录后时间线完全同步。")
+    result = {
+        "schema_version": 1, "username": username, "profile_url": f"https://x.com/{username}",
+        "requested_count": count, "include_replies": include_replies,
+        "scope": "包含回复，排除纯转发；按发布时间排序" if include_replies else
+                 "主帖（含引用帖），排除串内回复和纯转发；置顶帖按实际发布时间排序",
+        "started_at": started, "finished_at": now(), "timezone": "Asia/Shanghai",
+        "complete": len(posts) == count and mirror_ok and reply_coverage_ok,
+        "timeline_sources": sources, "warnings": list(dict.fromkeys(warnings)),
+        "summary": make_summary(posts), "posts": posts, "output_dir": str(run_dir.resolve()),
+    }
+    save_result(result, run_dir)
+    progress("结果已保存：" + str(run_dir))
+    return result
+
+
+def csv_safe(value):
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r", "\n")):
+        return "'" + value
+    return value
+
+
+def markdown_table(result: dict) -> str:
+    lines = [f"# @{result['username']} 最近推文流量", "", f"抓取完成：{result['finished_at']}",
+             "", "口径：" + result["scope"], "", "| 发布时间（北京） | 推文 | 浏览量 | 点赞 | 转发 | 回复 | 来源 |",
+             "|---|---|---:|---:|---:|---:|---|"]
+    for post in result["posts"]:
+        title = re.sub(r"[\[\]\\|\n\r]", " ", post["text"])[:58]
+        values = [str(post[key]) if post.get(key) is not None else "未知" for key in METRICS[:4]]
+        source = "X 原帖" if post["source"] == "x_original" else "未核实：" + post["source"]
+        lines.append(f"| {post['published_at'][:19].replace('T', ' ')} | [{title}]({post['url']}) | " +
+                     " | ".join(values) + f" | {source} |")
+    summary = result["summary"]
+    if result.get("schema_version", 1) >= 2:
+        mean = result.get("average_views")
+        lines += ["", "正式原创帖平均浏览量：" + (str(mean) if mean is not None else "不完整，不计算") + "。", ""]
+    else:
+        lines += ["", f"已知浏览量合计：{summary['views_total']}；均值：{summary['views_mean']}；中位数：{summary['views_median']}。", ""]
+    lines += ["- " + warning for warning in result["warnings"]]
+    return "\n".join(lines) + "\n"
+
+
+def save_result(result: dict, directory: Path):
+    (directory / "posts.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    fields = ["post_id", "username", "published_at", "text", *METRICS,
+              "url", "source", "fetched_at", "verification_error", "evidence",
+              "is_reply", "is_quote", "is_repost", "classification_verified"]
+    with (directory / "posts.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        for post in result["posts"]:
+            writer.writerow({key: csv_safe(post.get(key)) for key in fields})
+    (directory / "report.md").write_text(markdown_table(result), encoding="utf-8")
+
+
+def legacy_main() -> int:
+    parser = argparse.ArgumentParser(description="输入 X 主页，抓取最近10条主帖的公开流量。")
+    parser.add_argument("profile", nargs="?", help="主页链接或 @用户名")
+    parser.add_argument("--count", type=int, default=10)
+    parser.add_argument("--include-replies", action="store_true", help="包含回复（不含纯转发）")
+    parser.add_argument("--output", type=Path, help="结果根目录；每次创建独立子目录")
+    parser.add_argument("--gui", action="store_true", help="打开粘贴链接窗口")
+    args = parser.parse_args()
+    if args.gui or not args.profile:
+        from gui import run_gui
+        run_gui(args.profile or "")
+        return 0
+    try:
+        result = collect(args.profile, args.count, args.include_replies, args.output,
+                         progress=lambda message: print(message, flush=True))
+        print(markdown_table(result))
+        return 0 if result["complete"] and result["summary"]["verified_posts"] == len(result["posts"]) else 2
+    except (CollectorError, OSError) as exc:
+        print(f"抓取失败：{exc}", file=sys.stderr)
+        return 1
+
+
+def main() -> int:
+    from app import main as application_main
+    return application_main()
+
+
+if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    raise SystemExit(main())

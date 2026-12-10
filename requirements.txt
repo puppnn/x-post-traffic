@@ -1,0 +1,5 @@
+# Runtime versions used by the verified Windows source environment.
+beautifulsoup4==4.13.5
+certifi==2025.11.12
+soupsieve==2.5
+typing_extensions==4.15.0
