@@ -102,7 +102,7 @@ class V2CollectorTests(unittest.TestCase):
 
     def collect(self, dataset, count=10, cancel=None):
         with tempfile.TemporaryDirectory() as directory, patch.object(collector, "fetch_html", side_effect=dataset.fetch):
-            result = collector.collect_originals("ExampleUser", count, Path(directory), cancel=cancel)
+            result = collector.collect_originals("ExampleUser", count, Path(directory), cancel=cancel, capture_mode="full")
             saved = json.loads((Path(result["output_dir"]) / "posts.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["average_views"], result["average_views"])
             return result
@@ -173,7 +173,7 @@ class V2CollectorTests(unittest.TestCase):
         self.assertTrue(post["is_quote"])
 
 
-def fake_result(profile, count, output_root=None, cancel=None, event=lambda e: None):
+def fake_result(profile, count, output_root=None, cancel=None, event=lambda e: None, capture_mode="average"):
     username = profile.rsplit("/", 1)[-1]
     if username == "BadAccount":
         raise CollectorError("模拟账号不可公开读取")
@@ -181,7 +181,7 @@ def fake_result(profile, count, output_root=None, cancel=None, event=lambda e: N
     for post in posts:
         post["username"] = username
     analysis = analyze(posts, count)
-    return dict(username=username, status="completed", requested_count=count, complete=True,
+    return dict(username=username, status="completed", requested_count=count, complete=True, capture_mode=capture_mode,
                 average_views=analysis["average_views"], analysis=analysis, posts=posts,
                 warnings=[], output_dir=str(output_root), started_at="2026-12-10T12:00:00+08:00",
                 finished_at="2026-12-10T13:00:00+08:00")
@@ -197,7 +197,7 @@ class BatchTests(unittest.TestCase):
     def test_one_account_failure_does_not_destroy_other_and_retry_only_failed(self):
         with tempfile.TemporaryDirectory() as directory:
             manager = JobManager(Path(directory) / "state", fake_result)
-            job = manager.start("GoodAccount\nBadAccount\nOtherAccount", 10, Path(directory) / "results")
+            job = manager.start("GoodAccount\nBadAccount\nOtherAccount", 10, Path(directory) / "results", capture_mode="full")
             result = manager.wait(job["id"], 5)
             self.assertEqual([a["status"] for a in result["accounts"]], ["completed", "failed", "completed"])
             self.assertEqual(result["status"], "partial")
@@ -254,6 +254,7 @@ class LocalApiTests(unittest.TestCase):
                 self.request("/api/config", token=token, origin=origin)
             self.assertEqual(error.exception.code, 403)
         self.assertEqual(self.request("/api/config")["default_count"], 10)
+        self.assertEqual(self.request("/api/config")["default_capture_mode"], "average")
 
     def test_create_get_export_and_invalid_count(self):
         with self.assertRaises(urllib.error.HTTPError):
@@ -262,6 +263,7 @@ class LocalApiTests(unittest.TestCase):
                                       "output_root": str(self.root / "results")})["job"]
         self.dashboard.manager.wait(job["id"], 5)
         job = self.request("/api/jobs/" + job["id"])["job"]
+        self.assertEqual(job["capture_mode"], "average")
         self.assertEqual(job["accounts"][0]["result"]["average_views"], 104.5)
         request = urllib.request.Request(self.base + "/api/jobs/" + job["id"] + "/export?format=summary.csv",
                                          headers={"X-Session-Token": self.dashboard.token})

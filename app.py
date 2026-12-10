@@ -79,6 +79,7 @@ def main() -> int:
     parser.add_argument("profiles", nargs="*", help="主页或用户名（可多个）")
     parser.add_argument("--profiles-file", type=Path)
     parser.add_argument("--count", type=int, default=10)
+    parser.add_argument("--mode", choices=("average", "full"), default="average", help="默认仅均值；full保留正文、互动和分析")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--cli", action="store_true")
     parser.add_argument("--gui", action="store_true")
@@ -96,7 +97,7 @@ def main() -> int:
             profiles += "\n" + args.profiles_file.read_text(encoding="utf-8-sig")
         if args.cli or profiles and not args.gui:
             manager = JobManager(args.state_dir or state_root())
-            job = manager.start(profiles, args.count, args.output)
+            job = manager.start(profiles, args.count, args.output, capture_mode=args.mode)
             previous = None
             while True:
                 job = manager.wait(job["id"], timeout=0.5)

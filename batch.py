@@ -13,7 +13,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from collector import FetchError, collect_originals, default_output_root
+from collector import FetchError, collect_originals, default_output_root, validate_capture_mode
 from x_traffic import CollectorError, csv_safe, normalize_profile, now
 
 ACTIVE = {"queued", "running"}
@@ -77,9 +77,11 @@ def render_exports(job: dict, only=None):
     export("batch.json", lambda stream: json.dump(job, stream, ensure_ascii=False, indent=2))
     if only == "batch.json":
         return documents
-    summary_fields = ["username", "average_views", "status", "requested_count", "sample_count", "verified_count", "error"]
+    minimal = job.get("capture_mode", "full") == "average"
+    summary_fields = (["username", "average_views", "requested_count", "status"] if minimal else
+                      ["username", "average_views", "status", "requested_count", "sample_count", "verified_count", "error"])
     def write_summary(stream):
-        writer = csv.DictWriter(stream, fieldnames=summary_fields)
+        writer = csv.DictWriter(stream, fieldnames=summary_fields, extrasaction="ignore")
         writer.writeheader()
         for account in job["accounts"]:
             result = account.get("result") or {}
@@ -93,8 +95,11 @@ def render_exports(job: dict, only=None):
     export("summary.csv", write_summary, encoding="utf-8-sig", newline="")
     if only == "summary.csv":
         return documents
-    fields = ["username", "post_id", "published_at", "text", "views", "likes", "reposts", "replies",
-              "quotes", "bookmarks", "url", "source", "classification_verified", "fetched_at", "verification_error"]
+    minimal = job.get("capture_mode", "full") == "average"
+    fields = (["username", "post_id", "published_at", "views", "url", "source", "verification_method",
+               "classification_verified", "fetched_at", "verification_error"] if minimal else
+              ["username", "post_id", "published_at", "text", "views", "likes", "reposts", "replies",
+               "quotes", "bookmarks", "url", "source", "classification_verified", "fetched_at", "verification_error"])
     def write_posts(stream):
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
@@ -115,7 +120,7 @@ def render_exports(job: dict, only=None):
             posts.append('<li><a href="' + html.escape(post["url"], quote=True) + '">' +
                          html.escape(post["published_at"]) + "</a> · 浏览 " +
                          html.escape(str(post["views"]) if post.get("views") is not None else "未知") + " · " + html.escape(post.get("source", "")) +
-                         "<p>" + html.escape(post["text"]).replace("\n", "<br>") + "</p></li>")
+                         "<p>" + html.escape(post.get("text") or "轻量模式未采集正文").replace("\n", "<br>") + "</p></li>")
         details.append("<details><summary>@" + html.escape(account["username"]) + " · " +
                        html.escape(account["status"]) + "</summary><ul>" + "".join(posts) + "</ul></details>")
     report = ("<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content='width=device-width'>"
@@ -135,7 +140,8 @@ def render_exports(job: dict, only=None):
 def write_exports(job: dict):
     directory = Path(job["output_dir"])
     errors = []
-    for name, text in render_exports(job).items():
+    only = "summary.csv" if job.get("capture_mode", "full") == "average" else None
+    for name, text in render_exports(job, only=only).items():
         try:
             with atomic_open(directory / name) as stream:
                 stream.write(text)
@@ -220,7 +226,9 @@ class JobManager:
                     job["export_state_warning"] = "导出告警暂未落盘；抓取结果与批次完成状态不受影响。"
         return errors
 
-    def start(self, profiles: str, count: int = 10, output_root: str | Path | None = None, retry_of=None):
+    def start(self, profiles: str, count: int = 10, output_root: str | Path | None = None, retry_of=None,
+              capture_mode="average"):
+        capture_mode = validate_capture_mode(capture_mode)
         if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 200:
             raise CollectorError("N应为1–200之间的整数。")
         parsed = parse_profiles(profiles)
@@ -236,6 +244,7 @@ class JobManager:
             directory = destination / ("batch_" + now().replace(":", "").replace("+", "_") + "_" + job_id[:8])
             directory.mkdir(parents=True, exist_ok=False)
             job = {"id": job_id, "status": "queued", "count": count, "created_at": now(),
+                   "capture_mode": capture_mode,
                    "finished_at": None, "output_dir": str(directory.resolve()),
                    "total_accounts": len(parsed["valid"]), "completed_accounts": 0,
                    "current_username": None, "message": "等待开始", "retry_of": retry_of,
@@ -277,7 +286,8 @@ class JobManager:
 
                 try:
                     result = self.collector(account["profile_url"], job["count"],
-                                            Path(job["output_dir"]) / "accounts", cancel=cancel, event=event)
+                                            Path(job["output_dir"]) / "accounts", cancel=cancel, event=event,
+                                            capture_mode=job["capture_mode"])
                     with self.lock:
                         account["result"] = result
                         account["status"] = result["status"]
@@ -362,7 +372,8 @@ class JobManager:
         profiles = [a["profile_url"] for a in previous["accounts"] if a["status"] != "completed" or not (a.get("result") or {}).get("complete")]
         if not profiles:
             raise CollectorError("该批次没有需要重试的账号。")
-        return self.start("\n".join(profiles), previous["count"], Path(previous["output_dir"]).parent, retry_of=job_id)
+        return self.start("\n".join(profiles), previous["count"], Path(previous["output_dir"]).parent,
+                          retry_of=job_id, capture_mode=previous.get("capture_mode", "full"))
 
     def wait(self, job_id, timeout=None):
         thread = self.threads.get(job_id)

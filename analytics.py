@@ -13,11 +13,31 @@ def valid_count(value) -> bool:
     return type(value) is int and value >= 0
 
 
+def is_native_verified(post: dict) -> bool:
+    source = post.get("source")
+    verified_source = source == "x_original" or (
+        source == "x_profile" and post.get("verification_method") == "x_profile_native" and
+        post.get("native_profile_complete") is True)
+    return verified_source and post.get("classification_verified") is True and is_original(post)
+
+
+def analyze_average(posts: list[dict], requested_count: int, coverage_complete=True) -> dict:
+    if type(requested_count) is not int or requested_count < 1:
+        raise ValueError("requested_count must be a positive integer")
+    verified = sum(is_native_verified(post) for post in posts)
+    views = [post["views"] for post in posts if valid_count(post.get("views"))]
+    complete = bool(coverage_complete and len(posts) == requested_count and verified == requested_count and
+                    len(views) == requested_count)
+    total = sum(views) if views else None
+    return {"sample_count": len(posts), "requested_count": requested_count, "verified_count": verified,
+            "known_views_count": len(views), "complete": complete,
+            "average_views": total / requested_count if complete else None, "views_total": total}
+
+
 def analyze(posts: list[dict], requested_count: int, coverage_complete: bool = True) -> dict:
     if type(requested_count) is not int or requested_count < 1:
         raise ValueError("requested_count must be a positive integer")
-    verified = [p for p in posts if p.get("source") == "x_original" and
-                p.get("classification_verified") and is_original(p)]
+    verified = [p for p in posts if is_native_verified(p)]
     views = [p["views"] for p in posts if valid_count(p.get("views"))]
     complete = (coverage_complete and len(posts) == requested_count and
                 len(verified) == requested_count and len(views) == requested_count)

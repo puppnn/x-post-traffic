@@ -142,7 +142,7 @@ def mapping(value):
     return value if isinstance(value, dict) else {}
 
 
-def native_post(tweet: dict, username: str) -> dict | None:
+def native_post(tweet: dict, username: str, *, minimal=False) -> dict | None:
     tweet = mapping(tweet)
     legacy = mapping(tweet.get("legacy"))
     details = mapping(tweet.get("details")) or legacy
@@ -159,18 +159,12 @@ def native_post(tweet: dict, username: str) -> dict | None:
                      if created else snowflake_time(str(post_id)))
     except (ValueError, OSError, OverflowError):
         timestamp = snowflake_time(str(post_id))
-    note = mapping(mapping(mapping(tweet.get("note_tweet")).get("note_tweet_results")).get("result"))
     reply = mapping(tweet.get("reply_to_results"))
-    return {
+    post = {
         "post_id": str(post_id), "username": handle,
         "url": f"https://x.com/{handle}/status/{post_id}",
-        "published_at": timestamp, "text": note.get("text") or details.get("full_text", ""),
+        "published_at": timestamp,
         "views": number(mapping(tweet.get("views")).get("count"), blank_as_zero=False),
-        "likes": number(counts.get("favorite_count"), blank_as_zero=False),
-        "reposts": number(counts.get("retweet_count"), blank_as_zero=False),
-        "replies": number(counts.get("reply_count"), blank_as_zero=False),
-        "quotes": number(counts.get("quote_count"), blank_as_zero=False),
-        "bookmarks": number(counts.get("bookmark_count"), blank_as_zero=False),
         "is_reply": bool(details.get("in_reply_to_status_id_str") or
                          details.get("in_reply_to_status_id") or
                          legacy.get("in_reply_to_status_id_str") or legacy.get("in_reply_to_status_id") or
@@ -185,11 +179,20 @@ def native_post(tweet: dict, username: str) -> dict | None:
                          tweet.get("quoted_status_permalink") or legacy.get("quoted_status_permalink") or
                          details.get("quoted_status_permalink")),
         "classification_verified": bool(mapping(tweet.get("counts")) or "favorite_count" in legacy),
+        "native_profile_complete": (isinstance(details.get("full_text"), str) and created is not None and
+                                    all(key in counts for key in ("favorite_count", "retweet_count", "reply_count"))),
         "pinned": False,
     }
+    if not minimal:
+        note = mapping(mapping(mapping(tweet.get("note_tweet")).get("note_tweet_results")).get("result"))
+        post["text"] = note.get("text") or details.get("full_text", "")
+        for name, field in (("likes", "favorite_count"), ("reposts", "retweet_count"), ("replies", "reply_count"),
+                            ("quotes", "quote_count"), ("bookmarks", "bookmark_count")):
+            post[name] = number(counts.get(field), blank_as_zero=False)
+    return post
 
 
-def parse_native_post(html: str, username: str, post_id: str) -> dict:
+def parse_native_post(html: str, username: str, post_id: str, *, minimal=False) -> dict:
     for payload in native_payloads(html):
         for node in walk_dicts(payload):
             if node.get("__typename") == "TweetWithVisibilityResults":
@@ -198,13 +201,13 @@ def parse_native_post(html: str, username: str, post_id: str) -> dict:
             if node.get("__typename") == "Tweet" and str(node.get("rest_id")) == str(post_id):
                 if not mapping(node.get("counts")) and "favorite_count" not in mapping(node.get("legacy")):
                     continue  # A partial reference is not a verified metric snapshot.
-                post = native_post(node, username)
+                post = native_post(node, username, minimal=minimal)
                 if post is not None:
                     return post
     raise CollectorError("原帖未返回可解析的公开数据（可能要求登录或页面结构改变）。")
 
 
-def parse_native_timeline(html: str, username: str) -> list[dict]:
+def parse_native_timeline(html: str, username: str, *, minimal=False) -> list[dict]:
     posts = {}
     for payload in native_payloads(html):
         for instruction in walk_dicts(payload):
@@ -223,14 +226,14 @@ def parse_native_timeline(html: str, username: str) -> list[dict]:
                     tweet = mapping(mapping(content.get("tweet_results")).get("result"))
                     if tweet.get("__typename") == "TweetWithVisibilityResults":
                         tweet = mapping(tweet.get("tweet"))
-                    post = native_post(tweet, username)
+                    post = native_post(tweet, username, minimal=minimal)
                     if post:
                         post["pinned"] = kind == "TimelinePinEntry"
                         posts[post["post_id"]] = post
     return sorted(posts.values(), key=lambda p: int(p["post_id"]), reverse=True)
 
 
-def parse_mirror_timeline(html: str, username: str) -> tuple[list[dict], str | None]:
+def parse_mirror_timeline(html: str, username: str, *, minimal=False) -> tuple[list[dict], str | None]:
     soup = BeautifulSoup(html, "html.parser")
     posts = {}
     for item in soup.select(".timeline-item"):
@@ -248,16 +251,16 @@ def parse_mirror_timeline(html: str, username: str) -> tuple[list[dict], str | N
             "post_id": match[2], "username": match[1],
             "url": f"https://x.com/{match[1]}/status/{match[2]}",
             "published_at": snowflake_time(match[2]),
-            "text": content.get_text(" ", strip=True),
             "is_reply": bool(item.select_one(".replying-to")) or any(
                 c in classes for c in ("thread-middle", "thread-last")),
             "is_repost": False, "pinned": bool(item.select_one(".pinned")),
             "is_quote": bool(item.select_one(".quote, .quote-link, .quote-unavailable")),
             "classification_verified": False,
-            "quotes": None, "bookmarks": None,
         }
-        for metric, icon_class in (("views", "icon-views"), ("likes", "icon-heart"),
-                                   ("reposts", "icon-retweet"), ("replies", "icon-comment")):
+        if not minimal:
+            post.update(text=content.get_text(" ", strip=True), quotes=None, bookmarks=None)
+        for metric, icon_class in (() if minimal else (("views", "icon-views"), ("likes", "icon-heart"),
+                                   ("reposts", "icon-retweet"), ("replies", "icon-comment"))):
             icon = item.select_one(".tweet-stats ." + icon_class)
             post[metric] = number(icon.parent.get_text(" ", strip=True), blank_as_zero=metric != "views") if icon else None
         posts[post["post_id"]] = post

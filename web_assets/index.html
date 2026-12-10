@@ -123,6 +123,15 @@
             <p class="field-caption">按真实发布时间倒序取最近 <strong id="caption-n">10</strong> 条原创主帖，全部核实后计算严格均值。</p>
           </div>
 
+          <div class="form-group">
+            <label for="capture-mode-select" class="field-label">采集模式</label>
+            <select id="capture-mode-select" class="select" style="width:100%">
+              <option value="average" selected>仅平均浏览量（默认轻量）</option>
+              <option value="full">完整数据与分析</option>
+            </select>
+            <p class="field-caption">轻量只保留原创判定、官方浏览核实与均值，不采集正文/互动、不保存原始网页；完整模式保留全部功能。</p>
+          </div>
+
           <!-- 保存目录 -->
           <div class="form-group">
             <label for="output-root-input" class="field-label">本地保存目录</label>
@@ -382,7 +391,7 @@
           </div>
 
           <div class="results-footnote">
-            点击任意账号行可展开最近 <span id="footnote-n">10</span> 条原创主帖详情、来源核实信息及高级分析图表。未知指标显示「— / 不完整」，已确认的 0 浏览保留为 0。
+            点击任意账号行可展开最近 <span id="footnote-n">10</span> 条原创主帖的浏览明细与核实来源；完整模式另含全文与分析。未知指标显示「— / 不完整」，已确认的 0 浏览保留为 0。
           </div>
         </section>
       </div>

@@ -1324,6 +1324,18 @@ a:hover {
   overflow-x: auto;
 }
 
+.average-post-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid #e7edf5;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.average-post-table td .field-hint {
+  white-space: normal;
+  max-width: 300px;
+}
+
 .summary-table {
   width: 100%;
   border-collapse: collapse;

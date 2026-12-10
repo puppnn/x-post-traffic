@@ -5,6 +5,8 @@ Read README.md, then docs/MACOS-SETUP.md for a Mac deployment. Use a project-loc
 ## Core behavior
 
 - Default: latest 10 original top-level posts. Exclude reposts, quoted reposts and replies; sort pinned posts by their real timestamps.
+- New jobs default to `average` mode: essential identity/views only, no text/interactions/raw HTML or advanced analytics. `full` retains the complete workflow. Retries retain the originating mode; old jobs without a mode are full.
+- Average mode may reuse separately retained, complete native X profile objects. Require the `x_profile_native` proof and completeness flag, preserve `source=x_profile`, and fall back to detail requests for missing fields. Never reuse mirror view counts or relabel profile data as `x_original`.
 - A formal average requires exactly N selected posts, with native identity and views verified for all N. Never substitute an older post because a selected post's view count is missing. Missing is not zero.
 - Homepage stays account + strict average. Details and descriptive analysis are expandable.
 - Keep loopback-only binding, per-launch token validation and safe text rendering. Never print tokens or ask for X login credentials.

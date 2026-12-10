@@ -306,7 +306,7 @@ class BatchReliabilityTests(unittest.TestCase):
             raise FetchError("HTTP429", 429)
         with tempfile.TemporaryDirectory() as directory:
             manager = JobManager(Path(directory) / "state", limited)
-            job = manager.start("FirstAccount\nSecondAccount\nThirdAccount", 10, Path(directory) / "results")
+            job = manager.start("FirstAccount\nSecondAccount\nThirdAccount", 10, Path(directory) / "results", capture_mode="full")
             result = manager.wait(job["id"], 5)
             self.assertEqual(len(called), 1)
             self.assertEqual(result["stop_reason"], "rate_limited")
@@ -320,7 +320,7 @@ class BatchReliabilityTests(unittest.TestCase):
             return original_replace(path, target)
         with tempfile.TemporaryDirectory() as directory, patch.object(Path, "replace", replace):
             manager = JobManager(Path(directory) / "state", fake_result)
-            job = manager.start("FirstAccount\nSecondAccount\nThirdAccount", 10, Path(directory) / "results")
+            job = manager.start("FirstAccount\nSecondAccount\nThirdAccount", 10, Path(directory) / "results", capture_mode="full")
             result = manager.wait(job["id"], 5)
             self.assertEqual([a["status"] for a in result["accounts"]], ["completed"] * 3)
             self.assertTrue(any("summary.csv" in x for x in result["export_warnings"]))

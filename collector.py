@@ -4,6 +4,7 @@ from __future__ import annotations
 import concurrent.futures
 import datetime as dt
 import math
+import json
 import errno
 import http.client
 import re
@@ -11,12 +12,14 @@ import socket
 import ssl
 import sys
 import threading
+import time
+import functools
 import urllib.request
 from pathlib import Path
 
 import certifi
 
-from analytics import analyze, is_original
+from analytics import analyze, analyze_average, is_native_verified, is_original, valid_count
 from x_traffic import (ALLOWED_HOSTS, BEIJING, MAX_BYTES, MIRRORS, CollectorError, SafeRedirect,
                        make_summary, mirror_has_entries, normalize_profile, now, parse_mirror_timeline,
                        parse_native_post, parse_native_timeline, save_result)
@@ -36,6 +39,19 @@ class FetchError(CollectorError):
         self.status = status
         self.retryable = retryable
         self.details = details or {}
+
+
+def validate_capture_mode(value):
+    if value not in ("average", "full"):
+        raise CollectorError("采集模式应为average（仅均值）或full（完整）。")
+    return value
+
+
+@functools.lru_cache(maxsize=1)
+def tls_context():
+    context = ssl.create_default_context(cafile=certifi.where())
+    context.load_default_certs()
+    return context
 
 
 def safe_error_text(value) -> str:
@@ -117,9 +133,7 @@ def fetch_html(url: str) -> str:
         "User-Agent": "Mozilla/5.0", "Accept": "text/html,application/xhtml+xml",
         "Accept-Language": "en-US,en;q=0.9",
     })
-    context = ssl.create_default_context(cafile=certifi.where())
-    # Also retain the operating system trust store (e.g. managed Windows networks).
-    context.load_default_certs()
+    context = tls_context()
     try:
         native_hosts = {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}
         hosts = native_hosts if host in native_hosts else {host}
@@ -140,7 +154,10 @@ def fetch_html(url: str) -> str:
 
 def collect_originals(profile: str, count: int = 10, output_root: Path | None = None,
                       progress=lambda message: None, cancel: threading.Event | None = None,
-                      event=lambda value: None) -> dict:
+                      event=lambda value: None, capture_mode="average") -> dict:
+    capture_mode = validate_capture_mode(capture_mode)
+    minimal = capture_mode == "average"
+    began = time.perf_counter()
     username = normalize_profile(profile)
     if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 200:
         raise CollectorError("每个账号的N应为1–200之间的整数。")
@@ -148,9 +165,11 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
     directory = (output_root or default_output_root()) / (
         username + "_" + dt.datetime.now(BEIJING).strftime("%Y%m%d_%H%M%S_%f"))
     evidence = directory / "evidence"
-    evidence.mkdir(parents=True, exist_ok=False)
+    directory.mkdir(parents=True, exist_ok=False)
+    if not minimal:
+        evidence.mkdir()
     started = now()
-    candidates, checked = {}, {}
+    candidates, checked, profile_posts = {}, {}, {}
     warnings, sources = [], []
     max_pages = min(80, max(12, math.ceil(count / 4) + 8))
     max_requests = min(1200, max(40, count * 4 + 20))
@@ -203,20 +222,33 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
                 if cancel.wait(0.7 * attempt):
                     raise CollectorError("已取消。")
                 continue
-            (evidence / filename).write_text(html, encoding="utf-8")
+            if not minimal:
+                (evidence / filename).write_text(html, encoding="utf-8")
             return html
 
     def verify(post):
         result = dict(post)
+        cached = profile_posts.get(post["post_id"])
+        if (minimal and cached and cached.get("native_profile_complete") is True and
+                cached.get("classification_verified") is True and valid_count(cached.get("views")) and is_original(cached)):
+            # Reuse only the separately retained native object, never a mirror row that
+            # inherited its flags but may carry an older/different mirror view count.
+            result = dict(cached)
+            result.update(verification_method="x_profile_native", verification_error=None,
+                          verification_url=f"https://x.com/{username}", verification_attempts=0)
+            return result
         try:
             filename = "post_" + post["post_id"] + ".html"
             html = fetch(post["url"], filename)
-            native = parse_native_post(html, username, post["post_id"])
+            native = parse_native_post(html, username, post["post_id"], minimal=minimal)
             native["pinned"] = bool(post.get("pinned"))
-            result["discovery_snapshot"] = {key: post.get(key) for key in ("views", "likes", "reposts", "replies")}
+            if not minimal:
+                result["discovery_snapshot"] = {key: post.get(key) for key in ("views", "likes", "reposts", "replies")}
             result.update(native)
-            result.update(source="x_original", fetched_at=now(), evidence="evidence/" + filename,
+            result.update(source="x_original", fetched_at=now(), verification_method="x_post_detail",
                           verification_error=None)
+            if not minimal:
+                result["evidence"] = "evidence/" + filename
         except CollectorError as exc:
             result["verification_error"] = str(exc)
             if isinstance(exc, FetchError):
@@ -252,7 +284,7 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
                     for post in executor.map(verify, chunk):
                         checked[post["post_id"]] = post
-                        verified_count = sum(p.get('source') == 'x_original' for p in available(exhausted)[:count])
+                        verified_count = sum(is_native_verified(p) for p in available(exhausted)[:count])
                         with lock:
                             verified_progress = verified_count
                         emit("verify", verified_count, f"正在核实原创帖，已核实 {verified_count}/{count} 条…")
@@ -266,12 +298,15 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
             filename = f"profile_{host}.html"
             url = f"https://{host}/{username}"
             html = fetch(url, filename)
-            posts = parse_native_timeline(html, username)
+            posts = parse_native_timeline(html, username, minimal=minimal)
             if not posts:
                 raise CollectorError("X主页没有返回公开时间线。")
-            sources.append({"url": url, "fetched_at": now(), "evidence": "evidence/" + filename})
+            sources.append({"url": url, "fetched_at": now(), "evidence": None if minimal else "evidence/" + filename})
             for post in posts:
-                post.update(source="x_profile", fetched_at=now(), evidence="evidence/" + filename)
+                post.update(source="x_profile", fetched_at=now())
+                if not minimal:
+                    post["evidence"] = "evidence/" + filename
+                profile_posts[post["post_id"]] = dict(post)
                 candidates[post["post_id"]] = post
             break
         except CollectorError as exc:
@@ -292,14 +327,16 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
             try:
                 filename = f"timeline_{page_number}.html"
                 html = fetch(next_url, filename)
-                posts, next_href = parse_mirror_timeline(html, username)
+                posts, next_href = parse_mirror_timeline(html, username, minimal=minimal)
                 if not posts and not mirror_has_entries(html):
                     raise CollectorError("公开镜像未返回可解析的账号帖子。")
                 validated_next = pagination_url(mirror, username, next_href, current_url=next_url) if next_href else None
                 timeline_seen = True
-                sources.append({"url": next_url, "fetched_at": now(), "evidence": "evidence/" + filename})
+                sources.append({"url": next_url, "fetched_at": now(), "evidence": None if minimal else "evidence/" + filename})
                 for post in posts:
-                    post.update(source="mirror", fetched_at=now(), evidence="evidence/" + filename)
+                    post.update(source="mirror", fetched_at=now())
+                    if not minimal:
+                        post["evidence"] = "evidence/" + filename
                     prior = candidates.get(post["post_id"])
                     if prior:
                         post["pinned"] = post["pinned"] or prior.get("pinned", False)
@@ -346,23 +383,30 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
         if rate_limited:
             raise FetchError("站点限流，未取得账号数据，已停止后续请求。", 429)
         raise CollectorError("没有取得可用帖子。公开站点可能不可用、账号受保护或要求登录。")
-    if any(p.get("source") != "x_original" for p in selection):
+    if any(not is_native_verified(p) for p in selection):
         warnings.append("部分帖子未通过原帖核实，正式平均浏览量留空。")
     warnings.append("公开时间线可能缓存；浏览量是展示次数，非去重人数。")
-    analysis = analyze(selection, count, coverage_complete=coverage and not cancel.is_set())
+    analyzer = analyze_average if minimal else analyze
+    analysis = analyzer(selection, count, coverage_complete=coverage and not cancel.is_set())
     status = "cancelled" if cancel.is_set() else "completed" if analysis["complete"] else "partial"
     result = {
         "schema_version": 2, "username": username, "profile_url": f"https://x.com/{username}",
+        "capture_mode": capture_mode, "evidence_saved": not minimal,
         "requested_count": count, "scope": f"最近{count}条原创主帖，排除转发、引用转发和回复",
         "started_at": started, "finished_at": now(), "timezone": "Asia/Shanghai",
         "status": status, "complete": analysis["complete"], "average_views": analysis["average_views"],
-        "analysis": analysis, "summary": make_summary(selection), "posts": selection,
+        "analysis": analysis, "summary": analysis if minimal else make_summary(selection), "posts": selection,
         "timeline_sources": sources, "warnings": list(dict.fromkeys(warnings)),
         "requests_used": requests_used, "rate_limited": rate_limited,
         "request_diagnostics": request_diagnostics,
         "coverage_complete": coverage, "timeline_exhausted": timeline_exhausted,
+        "profile_native_reused": sum(p.get("verification_method") == "x_profile_native" for p in selection),
         "output_dir": str(directory.resolve()),
     }
-    save_result(result, directory)
+    result["elapsed_seconds"] = time.perf_counter() - began
+    if minimal:
+        (directory / "average.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    else:
+        save_result(result, directory)
     emit("done", len(selection), f"{len(selection)}/{count} 条原创帖；" + ("均值已核实。" if result["complete"] else "结果不完整，均值留空。"))
     return result

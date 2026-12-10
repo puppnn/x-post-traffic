@@ -684,6 +684,7 @@
       body: {
         profiles: profiles,
         count: count,
+        capture_mode: dom.captureMode.value,
         output_root: outputRoot
       }
     })
@@ -1175,7 +1176,7 @@
     dom.jobStatusBadge.className = "badge " + st.cls;
     dom.jobStatusBadge.textContent = st.label;
 
-    dom.jobCountPill.textContent = "最近 " + n + " 条原创主帖";
+    dom.jobCountPill.textContent = "最近 " + n + " 条原创主帖 · " + (job.capture_mode === "average" ? "仅均值" : "完整模式");
     dom.jobCreatedAt.textContent = "创建于 " + formatIsoDateTime(job.created_at);
     dom.jobAccountsProgress.textContent = "账号进度 " + (job.completed_accounts || 0) + " / " + (job.total_accounts || accounts.length);
     dom.jobOutputDir.textContent = job.output_dir || "—";
@@ -1199,7 +1200,7 @@
     dom.footnoteN.textContent = String(n);
 
     // 多账号对比入口（>=2 账号显示）
-    var canCompare = accounts.length >= 2;
+    var canCompare = accounts.length >= 2 && job.capture_mode !== "average";
     dom.btnToggleCompare.classList.toggle("hidden", !canCompare);
     if (!canCompare) {
       state.compareOpen = false;
@@ -1212,7 +1213,7 @@
 
   function renderCompareSection(job) {
     var accounts = Array.isArray(job.accounts) ? job.accounts : [];
-    if (!state.compareOpen || accounts.length < 2) {
+    if (!state.compareOpen || accounts.length < 2 || job.capture_mode === "average") {
       dom.compareSection.classList.add("hidden");
       return;
     }
@@ -1424,7 +1425,7 @@
       var a = acc.result.analysis;
       var req = acc.result.requested_count || targetN;
       if (hasStrictCompleteMean(acc)) {
-        return "已完整核实 " + (a.verified_count || 0) + "/" + req + " 条原创主帖（点击查看全文与分析）";
+        return "已完整核实 " + (a.verified_count || 0) + "/" + req + " 条原创主帖（点击查看" + (acc.result.capture_mode === "average" ? "浏览明细" : "全文与分析") + "）";
       }
       return "实际样本 " + (a.sample_count || 0) + "/" + req + " 条 · 原帖核实 " + (a.verified_count || 0) + " 条 · 已知浏览 " + (a.known_views_count || 0) + " 条";
     }
@@ -1600,6 +1601,35 @@
       var knownCnt = analysis ? analysis.known_views_count : allPosts.filter(function (p) { return isKnownNumber(p.views); }).length;
       var reason = "当前结果未满足最近 " + reqN + " 条严格均值口径（实际取得 " + sampleCnt + " 条，原帖核实 " + verCnt + " 条，已知浏览 " + knownCnt + " 条）。系统不以 0 填充未知项，也不以更老帖子替代缺失数据，因此首页均值显示「— / 不完整」。";
       panel.appendChild(el("div", "callout callout-warning", reason));
+    }
+
+    if ((result.capture_mode || job.capture_mode || "full") === "average") {
+      panel.appendChild(el("div", "callout callout-info", "仅平均浏览量模式：不采集正文、互动或原始网页。已复用 " +
+        (result.profile_native_reused || 0) + " 条X主页完整原生数据，其余帖子按详情核实。未用镜像浏览量代替官方核实。"));
+      var table = el("table", "summary-table average-post-table");
+      var head = el("thead");
+      var hr = el("tr");
+      ["发布时间", "浏览量", "核实来源", "原帖"].forEach(function (text) { hr.appendChild(el("th", "", text)); });
+      head.appendChild(hr); table.appendChild(head);
+      var body = el("tbody");
+      allPosts.forEach(function (post) {
+        var row = el("tr");
+        row.appendChild(el("td", "", formatIsoDateTime(post.published_at)));
+        row.appendChild(el("td", "num", formatInt(post.views)));
+        var nativeProfile = post.source === "x_profile" && post.verification_method === "x_profile_native" && post.native_profile_complete === true;
+        var source = nativeProfile ? "X主页原生数据 · 已核实" : post.source === "x_original" ? "X原帖详情 · 已核实" : "未核实";
+        var sourceCell = el("td", "", source);
+        if (post.verification_error) sourceCell.appendChild(el("div", "field-hint", post.verification_error));
+        row.appendChild(sourceCell);
+        var linkCell = el("td");
+        if (isSafeHttpUrl(post.url)) {
+          var link = el("a", "", "打开 ↗"); link.href = post.url; link.target = "_blank"; link.rel = "noopener noreferrer"; linkCell.appendChild(link);
+        }
+        row.appendChild(linkCell); body.appendChild(row);
+      });
+      table.appendChild(body);
+      var wrap = el("div", "table-scroll"); wrap.appendChild(table); panel.appendChild(wrap);
+      return panel;
     }
 
     var prefs = getAccountPrefs(key);
@@ -2362,6 +2392,7 @@
 
     dom.countRangeHint = $("count-range-hint");
     dom.countInput = $("count-input");
+    dom.captureMode = $("capture-mode-select");
     dom.captionN = $("caption-n");
     dom.outputRootInput = $("output-root-input");
     dom.btnChooseFolder = $("btn-choose-folder");

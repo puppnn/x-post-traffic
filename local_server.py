@@ -91,6 +91,7 @@ class Dashboard:
                 try:
                     if url.path == "/api/config":
                         self.send(200, {"version": APP_VERSION, "default_count": 10, "max_count": 200,
+                                        "default_capture_mode": "average",
                                         "default_output_root": str(default_output_root()),
                                         "active_job_id": dashboard.manager.active_id()})
                     elif url.path == "/api/jobs":
@@ -135,7 +136,8 @@ class Dashboard:
                                 self.send(409, {"error": "已有活动批次，请等待完成或先取消。"})
                             else:
                                 self.send(200, {"job": dashboard.manager.start(data.get("profiles", ""),
-                                          data.get("count", 10), data.get("output_root") or None)})
+                                          data.get("count", 10), data.get("output_root") or None,
+                                          capture_mode=data.get("capture_mode", "average"))})
                     elif path == "/api/open-folder":
                         job = dashboard.manager.snapshot(data.get("job_id"))
                         open_folder(job["output_dir"])
