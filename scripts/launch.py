@@ -13,6 +13,12 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def write_record(path, value):
+    temporary = path.with_name(path.name + "." + str(time.time_ns()) + ".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
 def process_identity(pid: int) -> tuple[str, str] | None:
     """Read one recorded PID locally; never display unrelated process information."""
     if sys.platform == "win32":
@@ -38,6 +44,7 @@ def main() -> int:
     directory.mkdir(parents=True, exist_ok=True)
     record = directory / "launch.json"
     app = ROOT / "app.py"
+    local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     if record.exists():
         try:
             previous = json.loads(record.read_text(encoding="utf-8"))
@@ -64,22 +71,28 @@ def main() -> int:
     metadata = {"pid": process.pid, "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
                 "process_start": born[0] if born else None, "process_command": born[1] if born else None,
                 "app": str(app), "ready_file": str(ready)}
-    record.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_record(record, metadata)
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         if ready.exists():
-            data = json.loads(ready.read_text(encoding="utf-8"))
-            if data.get("pid") == process.pid:
-                url = f"http://127.0.0.1:{data['port']}/"
-                with urllib.request.urlopen(url, timeout=3) as response:
-                    if response.status != 200:
-                        raise RuntimeError("本机页面检查未通过。")
-                metadata.update(port=data["port"], ready=True)
-                record.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
-                print("本机工作台已启动；请使用自动打开的浏览器页面。")
-                print("运行记录：" + str(record))
-                print("请在界面点击“退出工具”结束；没有创建开机服务或计划任务。")
-                return 0
+            try:
+                data = json.loads(ready.read_text(encoding="utf-8"))
+                if data.get("pid") == process.pid:
+                    url = f"http://127.0.0.1:{data['port']}/"
+                    with local_opener.open(url, timeout=3) as response:
+                        if response.status != 200:
+                            raise OSError("本机页面检查未通过。")
+                    born = process_identity(process.pid)
+                    metadata.update(port=data["port"], ready=True,
+                                    process_start=born[0] if born else metadata["process_start"],
+                                    process_command=born[1] if born else metadata["process_command"])
+                    write_record(record, metadata)
+                    print("本机工作台已启动；请使用自动打开的浏览器页面。")
+                    print("运行记录：" + str(record))
+                    print("请在界面点击“退出工具”结束；没有创建开机服务或计划任务。")
+                    return 0
+            except (OSError, ValueError, KeyError, TypeError):
+                pass  # A partial/late handshake must not orphan an otherwise starting app.
         if process.poll() is not None:
             print("启动失败，请查看runtime/desktop/app.log；没有自动重复启动。", file=sys.stderr)
             return 1

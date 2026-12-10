@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import copy
+import contextlib
 import csv
 import html
+import io
 import json
 import os
 import re
@@ -11,7 +13,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from collector import collect_originals, default_output_root
+from collector import FetchError, collect_originals, default_output_root
 from x_traffic import CollectorError, csv_safe, normalize_profile, now
 
 ACTIVE = {"queued", "running"}
@@ -45,17 +47,38 @@ def parse_profiles(text: str) -> dict:
     return {"valid": valid, "invalid": invalid, "duplicates": duplicates, "total_inputs": total}
 
 
+@contextlib.contextmanager
+def atomic_open(path: Path, *, encoding="utf-8", newline=None):
+    temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        with temp.open("w", encoding=encoding, newline=newline) as stream:
+            yield stream
+        temp.replace(path)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
 def atomic_json(path: Path, data):
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    temp.replace(path)
+    with atomic_open(path) as stream:
+        json.dump(data, stream, ensure_ascii=False, indent=2)
 
 
-def write_exports(job: dict):
-    directory = Path(job["output_dir"])
-    atomic_json(directory / "batch.json", job)
+def render_exports(job: dict, only=None):
+    documents = {}
+
+    def export(name, writer, *, encoding="utf-8", newline=None):
+        if only is not None and only != name:
+            return
+        stream = io.StringIO(newline=newline)
+        writer(stream)
+        documents[name] = ("\ufeff" if encoding == "utf-8-sig" else "") + stream.getvalue()
+
+    export("batch.json", lambda stream: json.dump(job, stream, ensure_ascii=False, indent=2))
+    if only == "batch.json":
+        return documents
     summary_fields = ["username", "average_views", "status", "requested_count", "sample_count", "verified_count", "error"]
-    with (directory / "summary.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+    def write_summary(stream):
         writer = csv.DictWriter(stream, fieldnames=summary_fields)
         writer.writeheader()
         for account in job["accounts"]:
@@ -67,14 +90,20 @@ def write_exports(job: dict):
                 "sample_count": analysis.get("sample_count", 0), "verified_count": analysis.get("verified_count", 0),
                 "error": account.get("error") or "",
             }.items()})
+    export("summary.csv", write_summary, encoding="utf-8-sig", newline="")
+    if only == "summary.csv":
+        return documents
     fields = ["username", "post_id", "published_at", "text", "views", "likes", "reposts", "replies",
               "quotes", "bookmarks", "url", "source", "classification_verified", "fetched_at", "verification_error"]
-    with (directory / "all_posts.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+    def write_posts(stream):
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         for account in job["accounts"]:
             for post in (account.get("result") or {}).get("posts", []):
                 writer.writerow({key: csv_safe(post.get(key)) for key in fields})
+    export("all_posts.csv", write_posts, encoding="utf-8-sig", newline="")
+    if only == "all_posts.csv":
+        return documents
     rows, details = [], []
     for account in job["accounts"]:
         result = account.get("result") or {}
@@ -85,7 +114,7 @@ def write_exports(job: dict):
         for post in result.get("posts", []):
             posts.append('<li><a href="' + html.escape(post["url"], quote=True) + '">' +
                          html.escape(post["published_at"]) + "</a> · 浏览 " +
-                         html.escape(str(post.get("views"))) + " · " + html.escape(post.get("source", "")) +
+                         html.escape(str(post["views"]) if post.get("views") is not None else "未知") + " · " + html.escape(post.get("source", "")) +
                          "<p>" + html.escape(post["text"]).replace("\n", "<br>") + "</p></li>")
         details.append("<details><summary>@" + html.escape(account["username"]) + " · " +
                        html.escape(account["status"]) + "</summary><ul>" + "".join(posts) + "</ul></details>")
@@ -99,7 +128,20 @@ def write_exports(job: dict):
               f"<th>{job['count']}条原创帖平均浏览量</th></tr></thead><tbody>" + "".join(rows) +
               "</tbody></table><h2>折叠明细</h2>" + "".join(details) +
               "<p>公开镜像可能缓存。浏览量是展示次数；不可据此推断去重人数或商业转化。</p></html>")
-    (directory / "report.html").write_text(report, encoding="utf-8")
+    export("report.html", lambda stream: stream.write(report))
+    return documents
+
+
+def write_exports(job: dict):
+    directory = Path(job["output_dir"])
+    errors = []
+    for name, text in render_exports(job).items():
+        try:
+            with atomic_open(directory / name) as stream:
+                stream.write(text)
+        except OSError as exc:
+            errors.append(f"{name}写入失败（{type(exc).__name__}），请关闭占用文件；网页仍可下载最新数据。")
+    return errors
 
 
 class JobManager:
@@ -108,13 +150,25 @@ class JobManager:
         self.root.mkdir(parents=True, exist_ok=True)
         self.collector = collector
         self.lock = threading.RLock()
+        self.export_lock = threading.Lock()
         self.jobs = {}
         self.cancel_events = {}
         self.threads = {}
-        for path in sorted(self.root.glob("*.json"))[-40:]:
+        def modified(path):
+            try:
+                return path.stat().st_mtime
+            except OSError:
+                return 0
+        for path in sorted(self.root.glob("*.json"), key=modified, reverse=True)[:40]:
             try:
                 job = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(job, dict):
+                    continue
                 if not re.fullmatch(r"[a-f0-9]{32}", job.get("id", "")):
+                    continue
+                if (job["id"] != path.stem or not isinstance(job.get("accounts"), list) or
+                        not isinstance(job.get("created_at"), str) or
+                        any(not isinstance(a, dict) or "status" not in a for a in job["accounts"])):
                     continue
                 if job["status"] in ACTIVE:
                     job["status"] = "cancelled"
@@ -122,6 +176,12 @@ class JobManager:
                     for account in job["accounts"]:
                         if account["status"] in ACTIVE:
                             account["status"] = "cancelled"
+                    job["finished_at"] = now()
+                    job["current_username"] = None
+                    try:
+                        self._save(job)
+                    except OSError:
+                        job["recovery_warning"] = "恢复状态未能落盘；当前界面仍按中断处理，未自动重放。"
                 self.jobs[job["id"]] = job
             except (OSError, ValueError, KeyError, TypeError):
                 continue
@@ -142,6 +202,23 @@ class JobManager:
 
     def _save(self, job):
         atomic_json(self.root / (job["id"] + ".json"), job)
+
+    def refresh_exports(self, job_id):
+        with self.export_lock:
+            snapshot = self.snapshot(job_id)
+            errors = write_exports(snapshot)
+        with self.lock:
+            job = self.jobs[job_id]
+            previous = (job.get("export_warnings", []), job["message"])
+            job["export_warnings"] = errors
+            message = job["message"].split("；导出告警：", 1)[0]
+            job["message"] = message + ("；导出告警：" + " ".join(errors) if errors else "")
+            if previous != (errors, job["message"]):
+                try:
+                    self._save(job)
+                except OSError:
+                    job["export_state_warning"] = "导出告警暂未落盘；抓取结果与批次完成状态不受影响。"
+        return errors
 
     def start(self, profiles: str, count: int = 10, output_root: str | Path | None = None, retry_of=None):
         if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 200:
@@ -166,9 +243,9 @@ class JobManager:
                    "accounts": [dict(account, status="queued", message="等待中", error=None, result=None,
                                      progress={"phase": "discover", "current": 0, "total": count})
                                 for account in parsed["valid"]]}
+            self._save(job)
             self.jobs[job_id] = job
             self.cancel_events[job_id] = threading.Event()
-            self._save(job)
             thread = threading.Thread(target=self._run, args=(job_id,), daemon=True, name="xtraffic-batch")
             self.threads[job_id] = thread
             thread.start()
@@ -177,10 +254,11 @@ class JobManager:
     def _run(self, job_id):
         job = self.jobs[job_id]
         cancel = self.cancel_events[job_id]
-        with self.lock:
-            job["status"] = "running"
-            self._save(job)
+        limited = False
         try:
+            with self.lock:
+                job["status"] = "running"
+                self._save(job)
             for account in job["accounts"]:
                 if cancel.is_set():
                     break
@@ -194,7 +272,8 @@ class JobManager:
                         account["progress"] = {key: value[key] for key in ("phase", "current", "total")}
                         account["message"] = value["message"]
                         job["message"] = "@" + account["username"] + "：" + value["message"]
-                        self._save(job)
+                        # UI reads live memory. Persist at account boundaries so a busy JSON
+                        # reader cannot turn one progress update into an account failure.
 
                 try:
                     result = self.collector(account["profile_url"], job["count"],
@@ -202,10 +281,16 @@ class JobManager:
                     with self.lock:
                         account["result"] = result
                         account["status"] = result["status"]
-                        account["message"] = "已完整核实" if result["complete"] else "部分结果，正式均值留空"
+                        account["message"] = ("已取消，结果不完整" if result["status"] == "cancelled" else
+                                              "已完整核实" if result["complete"] else "部分结果，正式均值留空")
                     if result.get("rate_limited"):
-                        job["message"] = "站点限流，已保存结果并停止剩余账号；可稍后重试。"
-                        cancel.set()
+                        limited = True
+                except FetchError as exc:
+                    with self.lock:
+                        account["status"] = "cancelled" if cancel.is_set() else "failed"
+                        account["error"] = str(exc)
+                        account["message"] = str(exc)
+                    limited = exc.status == 429
                 except (CollectorError, OSError) as exc:
                     with self.lock:
                         account["status"] = "cancelled" if cancel.is_set() else "failed"
@@ -220,14 +305,17 @@ class JobManager:
                 with self.lock:
                     job["completed_accounts"] += 1
                     self._save(job)
-                    write_exports(job)
+                self.refresh_exports(job_id)
+                if limited:
+                    break
             with self.lock:
-                if cancel.is_set():
+                if cancel.is_set() or limited:
                     for account in job["accounts"]:
                         if account["status"] in ACTIVE:
                             account["status"] = "cancelled"
-                            account["message"] = "已取消，未继续请求"
-                    job["status"] = "cancelled"
+                            account["message"] = "站点限流，未开始请求" if limited else "已取消，未继续请求"
+                    job["stop_reason"] = "rate_limited" if limited else "user_cancelled"
+                    job["status"] = "partial" if limited and any(a.get("result") for a in job["accounts"]) else "failed" if limited else "cancelled"
                 elif all(a["status"] == "completed" for a in job["accounts"]):
                     job["status"] = "completed"
                 elif any(a.get("result") for a in job["accounts"]):
@@ -236,15 +324,23 @@ class JobManager:
                     job["status"] = "failed"
                 job["finished_at"] = now()
                 job["current_username"] = None
-                job["message"] = {"completed": "全部账号已完整核实", "partial": "批次完成，部分账号结果不完整",
+                job["message"] = "站点限流，已保存结果并停止剩余账号，可稍后重试。" if limited else {"completed": "全部账号已完整核实", "partial": "批次完成，部分账号结果不完整",
                                   "failed": "批次未取得可用结果", "cancelled": job["message"] if "限流" in job["message"] else "已取消并保存已取得结果"}[job["status"]]
                 self._save(job)
-                write_exports(job)
+            self.refresh_exports(job_id)
         except OSError:
             with self.lock:
                 job["status"] = "failed"
                 job["finished_at"] = now()
                 job["message"] = "结果保存失败，请检查目标目录权限和磁盘空间。"
+                job["current_username"] = None
+                for account in job["accounts"]:
+                    if account["status"] == "running":
+                        account["status"] = "failed"
+                        account["error"] = "任务状态或结果保存失败。"
+                    elif account["status"] == "queued":
+                        account["status"] = "cancelled"
+                        account["message"] = "存储失败，未继续请求。"
                 try:
                     self._save(job)
                 except OSError:
@@ -263,7 +359,7 @@ class JobManager:
 
     def retry(self, job_id):
         previous = self.snapshot(job_id)
-        profiles = [a["profile_url"] for a in previous["accounts"] if a["status"] != "completed"]
+        profiles = [a["profile_url"] for a in previous["accounts"] if a["status"] != "completed" or not (a.get("result") or {}).get("complete")]
         if not profiles:
             raise CollectorError("该批次没有需要重试的账号。")
         return self.start("\n".join(profiles), previous["count"], Path(previous["output_dir"]).parent, retry_of=job_id)

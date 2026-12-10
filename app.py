@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 
 from analytics import analyze
-from batch import JobManager
+from batch import JobManager, atomic_json
 from local_server import Dashboard
 from platform_support import check_folder_picker
 from x_traffic import CollectorError, now
@@ -115,14 +115,21 @@ def main() -> int:
             return 0 if job["status"] == "completed" else 2
         dashboard = Dashboard(resource_root() / "web_assets", args.state_dir or state_root(), args.port)
         if args.ready_file:
-            args.ready_file.write_text(json.dumps({"pid": os.getpid(), "port": dashboard.port,
-                "started_at": now(), "frozen": bool(getattr(sys, "frozen", False))}), encoding="utf-8")
+            atomic_json(args.ready_file, {"pid": os.getpid(), "port": dashboard.port,
+                "started_at": now(), "frozen": bool(getattr(sys, "frozen", False))})
         dashboard.serve(open_browser=not args.no_browser)
         return 0
+    except KeyboardInterrupt:
+        if "manager" in locals():
+            active = manager.active_id()
+            if active:
+                manager.cancel(active)
+                manager.wait(active, timeout=25)
+        return 130
     except (CollectorError, OSError, ValueError) as exc:
         if sys.stderr:
             print("操作失败：" + str(exc), file=sys.stderr)
-        else:
+        elif sys.platform == "win32":
             import ctypes
             ctypes.windll.user32.MessageBoxW(None, str(exc), "X 推文流量工具", 16)
         return 1

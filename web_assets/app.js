@@ -1643,6 +1643,7 @@
 
   function buildAdvancedAnalysisBody(job, acc, key, result, allPosts, scoped, prefs) {
     var body = el("div", "advanced-body");
+    body.appendChild(el("p", "sub-section-note", "以下为当前候选样本已知值的描述统计，可按来源筛选；未核实值不用于替代首页严格均值。"));
     var analysis = result.analysis || {};
     var stats = scoped.isFiltered ? computeDescriptiveStats(scoped.posts) : {
       sample_count: isKnownNumber(analysis.sample_count) ? analysis.sample_count : allPosts.length,

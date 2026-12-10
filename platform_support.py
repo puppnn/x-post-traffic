@@ -21,10 +21,13 @@ def open_folder(path: str):
 
 def choose_folder() -> str:
     if sys.platform == "darwin":
-        result = subprocess.run([
-            "/usr/bin/osascript", "-e",
-            'POSIX path of (choose folder with prompt "选择抓取结果保存目录")',
-        ], capture_output=True, text=True, timeout=180)
+        try:
+            result = subprocess.run([
+                "/usr/bin/osascript", "-e",
+                'POSIX path of (choose folder with prompt "选择抓取结果保存目录")',
+            ], capture_output=True, text=True, timeout=180)
+        except subprocess.TimeoutExpired as exc:
+            raise CollectorError("目录选择超时，可重新选择或手动输入路径。") from exc
         if result.returncode == 0:
             return result.stdout.strip()
         if "-128" in result.stderr:

@@ -7,7 +7,7 @@ import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.0.0"
+from version import APP_VERSION as VERSION
 
 
 def main():
@@ -42,7 +42,7 @@ def main():
         args += ["--exclude-module", module]
     args.append(str(ROOT / "app.py"))
     subprocess.run(args, cwd=ROOT, check=True)
-    instructions = """X 推文流量工作台 2.0.0（Windows 64位）
+    instructions = f"""X 推文流量工作台 {VERSION}（Windows 64位）
 
 解压完整便携包，双击文件夹内的 XPostTraffic.exe，系统浏览器会自动打开本机工作台。
 请保留旁边的 _internal 运行库目录；无需安装Python。抓取需要网络能够访问X和公开镜像。

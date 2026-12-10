@@ -63,22 +63,32 @@ def snowflake_time(post_id: str) -> str:
     return dt.datetime.fromtimestamp(milliseconds / 1000, BEIJING).isoformat(timespec="seconds")
 
 
-def number(value) -> int | None:
+def number(value, *, blank_as_zero=True) -> int | None:
     """Unknown values stay unknown; blank visible counters mean zero."""
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value if value >= 0 else None
     text = str(value).strip().replace(",", "")
     if not text:
-        return 0
+        return 0 if blank_as_zero else None
     return int(text) if re.fullmatch(r"\d+", text) else None
 
 
 class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allowed_hosts=None):
+        self.allowed_hosts = frozenset(allowed_hosts or ALLOWED_HOSTS)
+        super().__init__()
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        destination = urllib.parse.urlsplit(newurl)
-        if destination.scheme != "https" or destination.hostname not in ALLOWED_HOSTS:
+        try:
+            destination = urllib.parse.urlsplit(newurl)
+            invalid = (destination.scheme != "https" or destination.hostname not in self.allowed_hosts or
+                       destination.username is not None or destination.password is not None or
+                       destination.port not in (None, 443))
+        except ValueError:
+            invalid = True
+        if invalid:
             raise CollectorError("网页重定向到了预期站点以外，已停止该请求。")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -128,39 +138,53 @@ def walk_dicts(value):
             yield from walk_dicts(child)
 
 
+def mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
 def native_post(tweet: dict, username: str) -> dict | None:
-    legacy = tweet.get("legacy") or {}
-    details = tweet.get("details") or legacy
-    author = tweet.get("core", {}).get("user_results", {}).get("result", {})
-    author_core = author.get("core") or author.get("legacy") or {}
+    tweet = mapping(tweet)
+    legacy = mapping(tweet.get("legacy"))
+    details = mapping(tweet.get("details")) or legacy
+    author = mapping(mapping(mapping(tweet.get("core")).get("user_results")).get("result"))
+    author_core = mapping(author.get("core")) or mapping(author.get("legacy"))
     handle = author_core.get("screen_name", "")
     post_id = tweet.get("rest_id")
-    if not post_id or not str(post_id).isdigit() or handle.lower() != username.lower():
+    if not post_id or not str(post_id).isdigit() or len(str(post_id)) > 20 or not isinstance(handle, str) or handle.lower() != username.lower():
         return None
-    counts = tweet.get("counts") or legacy
-    created = details.get("created_at_ms")
-    timestamp = (dt.datetime.fromtimestamp(created / 1000, BEIJING).isoformat(timespec="seconds")
-                 if created else snowflake_time(str(post_id)))
-    note = tweet.get("note_tweet", {}).get("note_tweet_results", {}).get("result", {})
+    counts = mapping(tweet.get("counts")) or legacy
+    created = number(details.get("created_at_ms"), blank_as_zero=False)
+    try:
+        timestamp = (dt.datetime.fromtimestamp(created / 1000, BEIJING).isoformat(timespec="seconds")
+                     if created else snowflake_time(str(post_id)))
+    except (ValueError, OSError, OverflowError):
+        timestamp = snowflake_time(str(post_id))
+    note = mapping(mapping(mapping(tweet.get("note_tweet")).get("note_tweet_results")).get("result"))
+    reply = mapping(tweet.get("reply_to_results"))
     return {
         "post_id": str(post_id), "username": handle,
         "url": f"https://x.com/{handle}/status/{post_id}",
         "published_at": timestamp, "text": note.get("text") or details.get("full_text", ""),
-        "views": number((tweet.get("views") or {}).get("count")),
-        "likes": number(counts.get("favorite_count")),
-        "reposts": number(counts.get("retweet_count")),
-        "replies": number(counts.get("reply_count")),
-        "quotes": number(counts.get("quote_count")),
-        "bookmarks": number(counts.get("bookmark_count")),
+        "views": number(mapping(tweet.get("views")).get("count"), blank_as_zero=False),
+        "likes": number(counts.get("favorite_count"), blank_as_zero=False),
+        "reposts": number(counts.get("retweet_count"), blank_as_zero=False),
+        "replies": number(counts.get("reply_count"), blank_as_zero=False),
+        "quotes": number(counts.get("quote_count"), blank_as_zero=False),
+        "bookmarks": number(counts.get("bookmark_count"), blank_as_zero=False),
         "is_reply": bool(details.get("in_reply_to_status_id_str") or
                          details.get("in_reply_to_status_id") or
-                         legacy.get("in_reply_to_status_id_str") or
-                         (tweet.get("reply_to_results") or {}).get("rest_id")),
-        "is_repost": bool(legacy.get("retweeted_status_result") or tweet.get("retweeted_status_result")),
+                         legacy.get("in_reply_to_status_id_str") or legacy.get("in_reply_to_status_id") or
+                         details.get("in_reply_to_user_id_str") or legacy.get("in_reply_to_user_id_str") or
+                         details.get("in_reply_to_screen_name") or legacy.get("in_reply_to_screen_name") or
+                         reply.get("rest_id") or reply.get("result")),
+        "is_repost": any(bool(data.get(key)) for data in (tweet, legacy, details) for key in (
+            "retweeted_status_result", "retweeted_status_results", "retweeted_tweet_results", "retweeted_status_id_str")),
         "is_quote": bool(tweet.get("quoted_tweet_results") or tweet.get("quoted_status_result") or
                          legacy.get("is_quote_status") or legacy.get("quoted_status_id_str") or
-                         details.get("quoted_status_id_str")),
-        "classification_verified": bool(tweet.get("counts") or "favorite_count" in legacy),
+                         details.get("quoted_status_id_str") or details.get("is_quote_status") or
+                         tweet.get("quoted_status_permalink") or legacy.get("quoted_status_permalink") or
+                         details.get("quoted_status_permalink")),
+        "classification_verified": bool(mapping(tweet.get("counts")) or "favorite_count" in legacy),
         "pinned": False,
     }
 
@@ -168,8 +192,11 @@ def native_post(tweet: dict, username: str) -> dict | None:
 def parse_native_post(html: str, username: str, post_id: str) -> dict:
     for payload in native_payloads(html):
         for node in walk_dicts(payload):
-            if node.get("__typename") == "Tweet" and node.get("rest_id") == post_id:
-                if not node.get("counts") and "favorite_count" not in node.get("legacy", {}):
+            if node.get("__typename") == "TweetWithVisibilityResults":
+                node = dict(mapping(node.get("tweet")))
+                node.setdefault("__typename", "Tweet")
+            if node.get("__typename") == "Tweet" and str(node.get("rest_id")) == str(post_id):
+                if not mapping(node.get("counts")) and "favorite_count" not in mapping(node.get("legacy")):
                     continue  # A partial reference is not a verified metric snapshot.
                 post = native_post(node, username)
                 if post is not None:
@@ -184,15 +211,18 @@ def parse_native_timeline(html: str, username: str) -> list[dict]:
             kind = instruction.get("__typename")
             if kind not in {"TimelinePinEntry", "TimelineAddEntries"}:
                 continue
-            entries = [instruction["entry"]] if kind == "TimelinePinEntry" else instruction.get("entries", [])
+            raw = [instruction.get("entry")] if kind == "TimelinePinEntry" else instruction.get("entries")
+            entries = raw if isinstance(raw, list) else []
             for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
                 # TimelineTweet containers only: never treat a nested quoted post as a separate entry.
                 for content in walk_dicts(entry.get("content", {})):
                     if content.get("__typename") != "TimelineTweet":
                         continue
-                    tweet = (content.get("tweet_results") or {}).get("result", {})
+                    tweet = mapping(mapping(content.get("tweet_results")).get("result"))
                     if tweet.get("__typename") == "TweetWithVisibilityResults":
-                        tweet = tweet.get("tweet", {})
+                        tweet = mapping(tweet.get("tweet"))
                     post = native_post(tweet, username)
                     if post:
                         post["pinned"] = kind == "TimelinePinEntry"
@@ -207,7 +237,7 @@ def parse_mirror_timeline(html: str, username: str) -> tuple[list[dict], str | N
         link = item.select_one("a.tweet-link")
         if not link or item.select_one(".retweet-header"):
             continue
-        match = re.fullmatch(r"/([A-Za-z0-9_]{1,15})/status/(\d+)(?:#.*)?", link.get("href", ""))
+        match = re.fullmatch(r"/([A-Za-z0-9_]{1,15})/status/(\d{1,20})(?:#.*)?", link.get("href", ""))
         if not match or match[1].lower() != username.lower():
             continue
         classes = item.get("class", [])
@@ -229,11 +259,15 @@ def parse_mirror_timeline(html: str, username: str) -> tuple[list[dict], str | N
         for metric, icon_class in (("views", "icon-views"), ("likes", "icon-heart"),
                                    ("reposts", "icon-retweet"), ("replies", "icon-comment")):
             icon = item.select_one(".tweet-stats ." + icon_class)
-            post[metric] = number(icon.parent.get_text(" ", strip=True)) if icon else None
+            post[metric] = number(icon.parent.get_text(" ", strip=True), blank_as_zero=metric != "views") if icon else None
         posts[post["post_id"]] = post
     next_link = soup.select_one(".show-more a[href*='cursor=']")
     return sorted(posts.values(), key=lambda p: int(p["post_id"]), reverse=True), (
         next_link.get("href") if next_link else None)
+
+
+def mirror_has_entries(html: str) -> bool:
+    return BeautifulSoup(html, "html.parser").select_one(".timeline-item a.tweet-link[href]") is not None
 
 
 def collapsed_threads(html: str, username: str) -> list[str]:
@@ -425,7 +459,7 @@ def collect(profile: str, count: int = 10, include_replies: bool = False,
 
 
 def csv_safe(value):
-    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r", "\n")):
+    if isinstance(value, str) and (value.startswith(("\t", "\r", "\n")) or value.lstrip(" \t\r\n\ufeff").startswith(("=", "+", "-", "@"))):
         return "'" + value
     return value
 

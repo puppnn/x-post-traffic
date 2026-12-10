@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hmac
 import json
-import mimetypes
 import re
 import secrets
 import threading
@@ -12,9 +11,10 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from batch import ACTIVE, JobManager, parse_profiles
+from batch import ACTIVE, JobManager, parse_profiles, render_exports
 from collector import default_output_root
 from platform_support import choose_folder, open_folder
+from version import APP_VERSION
 from x_traffic import CollectorError
 
 
@@ -24,6 +24,8 @@ class Dashboard:
         self.manager = manager or JobManager(state_root)
         self.token = secrets.token_urlsafe(32)
         self.folder_lock = threading.Lock()
+        self.lifecycle_lock = threading.Lock()
+        self.shutting_down = threading.Event()
         dashboard = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -78,13 +80,17 @@ class Dashboard:
                     if not path.is_file():
                         self.send(404, {"error": "界面文件不完整。"})
                         return
-                    self.send(200, path.read_bytes(), mimetypes.guess_type(name)[0] or "text/plain")
+                    content_types = {"index.html": "text/html; charset=utf-8",
+                                     "style.css": "text/css; charset=utf-8",
+                                     "app.js": "application/javascript; charset=utf-8",
+                                     "charts.js": "application/javascript; charset=utf-8"}
+                    self.send(200, path.read_bytes(), content_types[name])
                     return
                 if not self.authenticated():
                     return
                 try:
                     if url.path == "/api/config":
-                        self.send(200, {"version": "2.0.0", "default_count": 10, "max_count": 200,
+                        self.send(200, {"version": APP_VERSION, "default_count": 10, "max_count": 200,
                                         "default_output_root": str(default_output_root()),
                                         "active_job_id": dashboard.manager.active_id()})
                     elif url.path == "/api/jobs":
@@ -99,10 +105,10 @@ class Dashboard:
                             form = urllib.parse.parse_qs(url.query).get("format", [""])[0]
                             if form not in {"summary.csv", "all_posts.csv", "report.html", "batch.json"}:
                                 raise CollectorError("不支持的导出格式。")
-                            path = Path(job["output_dir"]) / form
-                            if not path.is_file():
-                                raise CollectorError("结果尚未保存，请等当前账号结束后导出。")
-                            self.send(200, path.read_bytes(), "application/octet-stream", form)
+                            # Downloads are read-only snapshots, independent of Excel locks or
+                            # whether the on-disk export was generated before the last account.
+                            body = render_exports(job, only=form)[form].encode("utf-8")
+                            self.send(200, body, "application/octet-stream", form)
                         else:
                             self.send(200, {"job": job})
                 except (CollectorError, OSError) as exc:
@@ -122,11 +128,14 @@ class Dashboard:
                     if path == "/api/preview":
                         self.send(200, parse_profiles(data.get("profiles", "")))
                     elif path == "/api/jobs":
-                        if dashboard.manager.active_id():
-                            self.send(409, {"error": "已有活动批次，请等待完成或先取消。"})
-                        else:
-                            self.send(200, {"job": dashboard.manager.start(data.get("profiles", ""),
-                                      data.get("count", 10), data.get("output_root") or None)})
+                        with dashboard.lifecycle_lock:
+                            if dashboard.shutting_down.is_set():
+                                self.send(409, {"error": "工具正在退出，不能创建新任务。"})
+                            elif dashboard.manager.active_id():
+                                self.send(409, {"error": "已有活动批次，请等待完成或先取消。"})
+                            else:
+                                self.send(200, {"job": dashboard.manager.start(data.get("profiles", ""),
+                                          data.get("count", 10), data.get("output_root") or None)})
                     elif path == "/api/open-folder":
                         job = dashboard.manager.snapshot(data.get("job_id"))
                         open_folder(job["output_dir"])
@@ -136,22 +145,26 @@ class Dashboard:
                             chosen = choose_folder()
                         self.send(200, {"path": chosen, "cancelled": not bool(chosen)})
                     elif path == "/api/shutdown":
-                        active = dashboard.manager.active_id()
-                        if active and not data.get("cancel_active"):
-                            self.send(409, {"error": "仍有运行任务，请确认取消后退出。"})
-                        else:
-                            self.send(200, {"ok": True})
-                            threading.Thread(target=dashboard.shutdown, daemon=True).start()
+                        with dashboard.lifecycle_lock:
+                            active = dashboard.manager.active_id()
+                            if active and not data.get("cancel_active"):
+                                self.send(409, {"error": "仍有运行任务，请确认取消后退出。"})
+                            else:
+                                dashboard.shutting_down.set()
+                                self.send(200, {"ok": True})
+                                threading.Thread(target=dashboard.shutdown, daemon=True).start()
                     else:
                         match = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/(cancel|retry)", path)
                         if not match:
                             self.send(404, {"error": "接口不存在。"})
                         elif match[2] == "cancel":
                             self.send(200, {"job": dashboard.manager.cancel(match[1])})
-                        elif dashboard.manager.active_id():
-                            self.send(409, {"error": "已有活动批次，请等待或取消。"})
                         else:
-                            self.send(200, {"job": dashboard.manager.retry(match[1])})
+                            with dashboard.lifecycle_lock:
+                                if dashboard.shutting_down.is_set() or dashboard.manager.active_id():
+                                    self.send(409, {"error": "工具正在退出或已有活动批次。"})
+                                else:
+                                    self.send(200, {"job": dashboard.manager.retry(match[1])})
                 except (CollectorError, ValueError, TypeError, OSError) as exc:
                     self.send(400, {"error": str(exc)})
 
@@ -161,13 +174,25 @@ class Dashboard:
 
     def serve(self, open_browser=True):
         if open_browser:
-            webbrowser.open(f"http://127.0.0.1:{self.port}/#token={self.token}")
+            def open_page():
+                try:
+                    webbrowser.open(f"http://127.0.0.1:{self.port}/#token={self.token}")
+                except (OSError, webbrowser.Error):
+                    pass  # Never print the authenticated URL into an error log.
+            threading.Thread(target=open_page, daemon=True, name="xtraffic-browser").start()
         try:
             self.server.serve_forever(poll_interval=0.2)
         finally:
+            self.shutting_down.set()
+            active = self.manager.active_id()
+            if active:
+                self.manager.cancel(active)
+                self.manager.wait(active, timeout=25)
             self.server.server_close()
 
     def shutdown(self):
+        with self.lifecycle_lock:
+            self.shutting_down.set()
         active = self.manager.active_id()
         if active:
             self.manager.cancel(active)
