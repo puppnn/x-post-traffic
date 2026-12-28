@@ -1,6 +1,7 @@
-"""Serial account queue, independent outcomes and durable local exports."""
+"""Bounded account queue, independent outcomes and durable local exports."""
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import contextlib
 import csv
@@ -13,7 +14,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from collector import FetchError, collect_originals, default_output_root, validate_capture_mode
+from collector import FetchError, RequestGate, collect_originals, default_output_root, validate_capture_mode
 from x_traffic import CollectorError, csv_safe, normalize_profile, now
 
 ACTIVE = {"queued", "running"}
@@ -78,8 +79,10 @@ def render_exports(job: dict, only=None):
     if only == "batch.json":
         return documents
     minimal = job.get("capture_mode", "full") == "average"
-    summary_fields = (["username", "average_views", "requested_count", "status"] if minimal else
-                      ["username", "average_views", "status", "requested_count", "sample_count", "verified_count", "error"])
+    summary_fields = ["username", "average_views", "followers_count", "reference_average_views",
+                      "followers_source", "requested_count", "status"]
+    if not minimal:
+        summary_fields.extend(["sample_count", "verified_count", "error"])
     def write_summary(stream):
         writer = csv.DictWriter(stream, fieldnames=summary_fields, extrasaction="ignore")
         writer.writeheader()
@@ -88,6 +91,8 @@ def render_exports(job: dict, only=None):
             analysis = result.get("analysis") or {}
             writer.writerow({key: csv_safe(value) for key, value in {
                 "username": account["username"], "average_views": result.get("average_views"),
+                "reference_average_views": result.get("reference_average_views"),
+                "followers_count": result.get("followers_count"), "followers_source": result.get("followers_source"),
                 "status": account["status"], "requested_count": job["count"],
                 "sample_count": analysis.get("sample_count", 0), "verified_count": analysis.get("verified_count", 0),
                 "error": account.get("error") or "",
@@ -95,10 +100,9 @@ def render_exports(job: dict, only=None):
     export("summary.csv", write_summary, encoding="utf-8-sig", newline="")
     if only == "summary.csv":
         return documents
-    minimal = job.get("capture_mode", "full") == "average"
-    fields = (["username", "post_id", "published_at", "views", "url", "source", "verification_method",
+    fields = (["username", "post_id", "published_at", "views", "mirror_views", "url", "source", "verification_method",
                "classification_verified", "fetched_at", "verification_error"] if minimal else
-              ["username", "post_id", "published_at", "text", "views", "likes", "reposts", "replies",
+              ["username", "post_id", "published_at", "text", "views", "mirror_views", "likes", "reposts", "replies",
                "quotes", "bookmarks", "url", "source", "classification_verified", "fetched_at", "verification_error"])
     def write_posts(stream):
         writer = csv.DictWriter(stream, fieldnames=fields)
@@ -113,14 +117,24 @@ def render_exports(job: dict, only=None):
     for account in job["accounts"]:
         result = account.get("result") or {}
         mean = result.get("average_views")
+        reference = result.get("reference_average_views")
+        mean_text = f"{mean:,.2f}" if mean is not None else "—（不完整）"
+        if mean is None and reference is not None:
+            mean_text = f"{reference:,.2f}（镜像参考 · 未核实）"
+        fans = result.get("followers_count")
+        fan_text = f"{fans:,}" if fans is not None else "—"
+        if result.get("followers_source") == "mirror":
+            fan_text += "（镜像快照）"
         rows.append("<tr><td>@" + html.escape(account["username"]) + "</td><td>" +
-                    (f"{mean:,.2f}" if mean is not None else "—（不完整）") + "</td></tr>")
+                    mean_text + "</td><td>" + fan_text + "</td></tr>")
         posts = []
         for post in result.get("posts", []):
             posts.append('<li><a href="' + html.escape(post["url"], quote=True) + '">' +
                          html.escape(post["published_at"]) + "</a> · 浏览 " +
                          html.escape(str(post["views"]) if post.get("views") is not None else "未知") + " · " + html.escape(post.get("source", "")) +
-                         "<p>" + html.escape(post.get("text") or "轻量模式未采集正文").replace("\n", "<br>") + "</p></li>")
+                         (f" · 镜像参考 {post['mirror_views']:,}" if reference is not None and post.get("mirror_views") is not None else "") +
+                         ("<p>" + html.escape(post.get("text") or "").replace("\n", "<br>") + "</p>" if not minimal else "") +
+                         "</li>")
         details.append("<details><summary>@" + html.escape(account["username"]) + " · " +
                        html.escape(account["status"]) + "</summary><ul>" + "".join(posts) + "</ul></details>")
     report = ("<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content='width=device-width'>"
@@ -128,9 +142,9 @@ def render_exports(job: dict, only=None):
               "padding:20px;color:#172033;background:#f5f7fb}table{width:100%;border-collapse:collapse;background:white}"
               "th,td{padding:14px;text-align:left;border-bottom:1px solid #dde3ef}details{background:white;padding:16px;"
               "margin-top:12px}p{white-space:normal;overflow-wrap:anywhere}summary{cursor:pointer}</style>"
-              f"<h1>最近{job['count']}条原创帖平均浏览量</h1><p>生成于 " + html.escape(now()) +
-              "。排除转发、引用转发和回复；全部N条核实后才计算总和/N。</p><table><thead><tr><th>账号</th>"
-              f"<th>{job['count']}条原创帖平均浏览量</th></tr></thead><tbody>" + "".join(rows) +
+              f"<h1>最近{job['count']}条原创帖平均浏览量与粉丝数</h1><p>生成于 " + html.escape(now()) +
+              "。排除转发、引用转发和回复。仅全部 N 条核实后才给出正式均值。镜像参考按 N 条候选帖计算，未经 X 完整核实。</p><table><thead><tr><th>账号</th>"
+              f"<th>{job['count']}条原创帖平均浏览量</th><th>粉丝数</th></tr></thead><tbody>" + "".join(rows) +
               "</tbody></table><h2>折叠明细</h2>" + "".join(details) +
               "<p>公开镜像可能缓存。浏览量是展示次数；不可据此推断去重人数或商业转化。</p></html>")
     export("report.html", lambda stream: stream.write(report))
@@ -156,7 +170,7 @@ class JobManager:
         self.root.mkdir(parents=True, exist_ok=True)
         self.collector = collector
         self.lock = threading.RLock()
-        self.export_lock = threading.Lock()
+        self.export_lock = threading.RLock()
         self.jobs = {}
         self.cancel_events = {}
         self.threads = {}
@@ -184,6 +198,7 @@ class JobManager:
                             account["status"] = "cancelled"
                     job["finished_at"] = now()
                     job["current_username"] = None
+                    job["running_usernames"] = []
                     try:
                         self._save(job)
                     except OSError:
@@ -227,8 +242,10 @@ class JobManager:
         return errors
 
     def start(self, profiles: str, count: int = 10, output_root: str | Path | None = None, retry_of=None,
-              capture_mode="average"):
+              capture_mode="average", account_concurrency=2):
         capture_mode = validate_capture_mode(capture_mode)
+        if type(account_concurrency) is not int or not 1 <= account_concurrency <= 4:
+            raise CollectorError("账号并发数应为 1–4 之间的整数。")
         if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 200:
             raise CollectorError("N应为1–200之间的整数。")
         parsed = parse_profiles(profiles)
@@ -244,7 +261,8 @@ class JobManager:
             directory = destination / ("batch_" + now().replace(":", "").replace("+", "_") + "_" + job_id[:8])
             directory.mkdir(parents=True, exist_ok=False)
             job = {"id": job_id, "status": "queued", "count": count, "created_at": now(),
-                   "capture_mode": capture_mode,
+                   "capture_mode": capture_mode, "account_concurrency": account_concurrency,
+                   "running_usernames": [],
                    "finished_at": None, "output_dir": str(directory.resolve()),
                    "total_accounts": len(parsed["valid"]), "completed_accounts": 0,
                    "current_username": None, "message": "等待开始", "retry_of": retry_of,
@@ -260,65 +278,88 @@ class JobManager:
             thread.start()
             return self.snapshot(job_id)
 
+    @staticmethod
+    def _update_running(job):
+        running = [a["username"] for a in job["accounts"] if a["status"] == "running"]
+        job["running_usernames"] = running
+        job["current_username"] = running[0] if running else None
+
+    def _collect_account(self, job, account, cancel, gate):
+        # Each invocation owns its callback, including callbacks from post-detail threads.
+        def event(value):
+            with self.lock:
+                account["progress"] = {key: value[key] for key in ("phase", "current", "total")}
+                account["message"] = value["message"]
+                if not cancel.is_set() and not gate.limited.is_set():
+                    job["message"] = "@" + account["username"] + "：" + value["message"]
+
+        with self.lock:
+            if cancel.is_set() or gate.limited.is_set():
+                return
+            account.update(status="running", message="正在抓取")
+            self._update_running(job)
+        try:
+            result = self.collector(account["profile_url"], job["count"],
+                                    Path(job["output_dir"]) / "accounts", cancel=cancel, event=event,
+                                    capture_mode=job["capture_mode"], request_gate=gate)
+            if result.get("rate_limited"):
+                gate.limit()
+            message = ("已取消，结果不完整" if result["status"] == "cancelled" else
+                       "原创均值已核实" if result["complete"] else
+                       "镜像参考，未经 X 完整核实" if result.get("reference_average_views") is not None else
+                       "部分结果，正式均值留空")
+            if "followers_count" in result and result["followers_count"] is None:
+                message += "，粉丝数未取得"
+            outcome = dict(result=result, status=result["status"], message=message)
+        except (CollectorError, OSError) as exc:
+            if isinstance(exc, FetchError) and exc.status == 429:
+                gate.limit()
+            outcome = dict(status="cancelled" if cancel.is_set() else "failed", error=str(exc), message=str(exc))
+        except Exception as exc:
+            message = f"账号处理异常（{type(exc).__name__}）"
+            outcome = dict(status="failed", error=message, message=message)
+        with self.lock:
+            account.update(outcome)
+            job["completed_accounts"] += 1
+            self._update_running(job)
+            if gate.limited.is_set():
+                job["message"] = "站点限流，正在保存已取得的结果…"
+
     def _run(self, job_id):
         job = self.jobs[job_id]
         cancel = self.cancel_events[job_id]
-        limited = False
+        gate = RequestGate()
         try:
             with self.lock:
                 job["status"] = "running"
                 self._save(job)
-            for account in job["accounts"]:
-                if cancel.is_set():
-                    break
-                with self.lock:
-                    account["status"] = "running"
-                    job["current_username"] = account["username"]
-                    self._save(job)
-
-                def event(value):
-                    with self.lock:
-                        account["progress"] = {key: value[key] for key in ("phase", "current", "total")}
-                        account["message"] = value["message"]
-                        job["message"] = "@" + account["username"] + "：" + value["message"]
-                        # UI reads live memory. Persist at account boundaries so a busy JSON
-                        # reader cannot turn one progress update into an account failure.
-
+            # Only the coordinator writes batch files. Keep at most one live future per slot,
+            # so a slow first account cannot delay saving another or hold up a free worker.
+            slots = job["account_concurrency"]
+            remaining = iter(job["accounts"])
+            pending = set()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=slots, thread_name_prefix="xtraffic-account") as pool:
                 try:
-                    result = self.collector(account["profile_url"], job["count"],
-                                            Path(job["output_dir"]) / "accounts", cancel=cancel, event=event,
-                                            capture_mode=job["capture_mode"])
-                    with self.lock:
-                        account["result"] = result
-                        account["status"] = result["status"]
-                        account["message"] = ("已取消，结果不完整" if result["status"] == "cancelled" else
-                                              "已完整核实" if result["complete"] else "部分结果，正式均值留空")
-                    if result.get("rate_limited"):
-                        limited = True
-                except FetchError as exc:
-                    with self.lock:
-                        account["status"] = "cancelled" if cancel.is_set() else "failed"
-                        account["error"] = str(exc)
-                        account["message"] = str(exc)
-                    limited = exc.status == 429
-                except (CollectorError, OSError) as exc:
-                    with self.lock:
-                        account["status"] = "cancelled" if cancel.is_set() else "failed"
-                        account["error"] = str(exc)
-                        account["message"] = str(exc)
-                except Exception as exc:
-                    # A single unexpected account error must not destroy completed accounts.
-                    with self.lock:
-                        account["status"] = "failed"
-                        account["error"] = f"账号处理异常（{type(exc).__name__}）"
-                        account["message"] = account["error"]
-                with self.lock:
-                    job["completed_accounts"] += 1
-                    self._save(job)
-                self.refresh_exports(job_id)
-                if limited:
-                    break
-            with self.lock:
+                    while True:
+                        while len(pending) < slots and not cancel.is_set() and not gate.limited.is_set():
+                            account = next(remaining, None)
+                            if account is None:
+                                break
+                            pending.add(pool.submit(self._collect_account, job, account, cancel, gate))
+                        if not pending:
+                            break
+                        done, pending = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                        for future in done:
+                            future.result()
+                        with self.lock:
+                            self._save(job)
+                        self.refresh_exports(job_id)
+                except (OSError, RuntimeError):
+                    cancel.set()  # Drain in-flight collectors before exposing a terminal state.
+                    raise
+            limited = gate.limited.is_set()
+            # Hold the same lock order as refresh_exports until the final files are ready.
+            with self.export_lock, self.lock:
                 if cancel.is_set() or limited:
                     for account in job["accounts"]:
                         if account["status"] in ACTIVE:
@@ -334,23 +375,30 @@ class JobManager:
                     job["status"] = "failed"
                 job["finished_at"] = now()
                 job["current_username"] = None
-                job["message"] = "站点限流，已保存结果并停止剩余账号，可稍后重试。" if limited else {"completed": "全部账号已完整核实", "partial": "批次完成，部分账号结果不完整",
+                job["running_usernames"] = []
+                job["message"] = "站点限流，已保存结果并停止剩余账号，可稍后重试。" if limited else {"completed": "全部账号原创均值已核实", "partial": "批次完成，部分账号结果不完整",
                                   "failed": "批次未取得可用结果", "cancelled": job["message"] if "限流" in job["message"] else "已取消并保存已取得结果"}[job["status"]]
+                if job["status"] == "completed":
+                    missing = sum(a["result"].get("followers_count", 0) is None for a in job["accounts"])
+                    if missing:
+                        job["message"] += f"，{missing} 个账号粉丝数未取得，可重试。"
                 self._save(job)
-            self.refresh_exports(job_id)
-        except OSError:
+                self.refresh_exports(job_id)
+        except (OSError, RuntimeError) as exc:
             with self.lock:
                 job["status"] = "failed"
                 job["finished_at"] = now()
-                job["message"] = "结果保存失败，请检查目标目录权限和磁盘空间。"
+                job["message"] = ("结果保存失败，请检查目标目录权限和磁盘空间。" if isinstance(exc, OSError)
+                                  else "批次工作线程异常，已停止后续抓取。")
                 job["current_username"] = None
+                job["running_usernames"] = []
                 for account in job["accounts"]:
                     if account["status"] == "running":
                         account["status"] = "failed"
                         account["error"] = "任务状态或结果保存失败。"
                     elif account["status"] == "queued":
                         account["status"] = "cancelled"
-                        account["message"] = "存储失败，未继续请求。"
+                        account["message"] = "批次中止，未继续请求。"
                 try:
                     self._save(job)
                 except OSError:
@@ -369,11 +417,17 @@ class JobManager:
 
     def retry(self, job_id):
         previous = self.snapshot(job_id)
-        profiles = [a["profile_url"] for a in previous["accounts"] if a["status"] != "completed" or not (a.get("result") or {}).get("complete")]
+        profiles = []
+        for account in previous["accounts"]:
+            result = account.get("result") or {}
+            missing_followers = "followers_count" in result and result["followers_count"] is None
+            if account["status"] != "completed" or not result.get("complete") or missing_followers:
+                profiles.append(account["profile_url"])
         if not profiles:
             raise CollectorError("该批次没有需要重试的账号。")
         return self.start("\n".join(profiles), previous["count"], Path(previous["output_dir"]).parent,
-                          retry_of=job_id, capture_mode=previous.get("capture_mode", "full"))
+                          retry_of=job_id, capture_mode=previous.get("capture_mode", "full"),
+                          account_concurrency=previous.get("account_concurrency", 1))
 
     def wait(self, job_id, timeout=None):
         thread = self.threads.get(job_id)

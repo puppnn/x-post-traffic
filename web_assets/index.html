@@ -22,11 +22,12 @@
             <h1 class="brand-title">X 推文流量工作台</h1>
             <span id="app-version" class="version-pill">v2</span>
           </div>
-          <p class="brand-subtitle">默认口径：最近 N 条原创主帖严格平均浏览量（排除转发、引用与回复）</p>
+          <p class="brand-subtitle">最近 N 条原创帖平均浏览量与粉丝数 · 排除转发、引用和回复</p>
         </div>
       </div>
 
       <div class="topbar-actions">
+        <button type="button" id="btn-go-setup" class="btn btn-secondary btn-sm">新建抓取</button>
         <div id="live-status-pill" class="live-status-pill is-idle" aria-live="polite">
           <span class="status-dot" aria-hidden="true"></span>
           <span id="live-status-text">就绪</span>
@@ -120,16 +121,27 @@
                 aria-label="自定义每账号条数"
               >
             </div>
-            <p class="field-caption">按真实发布时间倒序取最近 <strong id="caption-n">10</strong> 条原创主帖，全部核实后计算严格均值。</p>
+            <p class="field-caption">最近 <strong id="caption-n">10</strong> 条原创帖全部核实后才给正式均值。镜像参考值会明确标为未核实。</p>
           </div>
 
           <div class="form-group">
-            <label for="capture-mode-select" class="field-label">采集模式</label>
-            <select id="capture-mode-select" class="select" style="width:100%">
-              <option value="average" selected>仅平均浏览量（默认轻量）</option>
-              <option value="full">完整数据与分析</option>
-            </select>
-            <p class="field-caption">轻量只保留原创判定、官方浏览核实与均值，不采集正文/互动、不保存原始网页；完整模式保留全部功能。</p>
+            <div class="capture-controls">
+              <label class="field-label" for="capture-mode-select">采集模式
+                <select id="capture-mode-select" class="select">
+                  <option value="average" selected>均值与粉丝数（轻量）</option>
+                  <option value="full">完整数据与分析</option>
+                </select>
+              </label>
+              <label class="field-label" for="account-concurrency">同时抓取
+                <select id="account-concurrency" class="select">
+                  <option value="1">1 个账号</option>
+                  <option value="2" selected>2 个账号</option>
+                  <option value="3">3 个账号</option>
+                  <option value="4">4 个账号</option>
+                </select>
+              </label>
+            </div>
+            <p class="field-caption">轻量模式保留浏览明细与粉丝数。完整模式另含正文、互动、原始网页和分析。</p>
           </div>
 
           <!-- 保存目录 -->
@@ -192,7 +204,7 @@
               </div>
               <div class="queue-summary-actions">
                 <button type="button" id="btn-queue-cancel" class="btn btn-danger-ghost btn-xs hidden">取消</button>
-                <button type="button" id="btn-queue-retry" class="btn btn-secondary btn-xs hidden">仅重试失败</button>
+                <button type="button" id="btn-queue-retry" class="btn btn-secondary btn-xs hidden">重试缺失项</button>
               </div>
             </div>
             <p id="queue-message" class="queue-message"></p>
@@ -239,7 +251,7 @@
         </div>
         <h2 class="empty-title">尚未选择或运行抓取批次</h2>
         <p class="empty-desc">
-          在左侧粘贴 X 主页链接或导入 TXT 名单，点击「开始抓取」即可统计每个账号最近 N 条原创主帖的平均浏览量。
+          粘贴 X 主页链接或导入 TXT 名单，点击「开始抓取」即可查看各账号的原创帖平均浏览量和粉丝数。
         </p>
         <div class="empty-rules">
           <div class="empty-rule-item">
@@ -247,12 +259,12 @@
             <span>自动排除纯转发、引用转发与回复；旧置顶按真实发布时间排序，不挤占最新名额。</span>
           </div>
           <div class="empty-rule-item">
-            <strong>完整核实才出均值</strong>
-            <span>全部 N 条完成原帖身份与浏览量核实才计算总和 ÷ N，缺数标「不完整」，不以更老帖子替代。</span>
+            <strong>区分正式均值与镜像参考</strong>
+            <span>全部 N 条经 X 核实后才显示正式均值。橙色参考值来自镜像识别的候选原创帖，未经 X 核实。</span>
           </div>
           <div class="empty-rule-item">
-            <strong>首页精简、明细可展开</strong>
-            <span>首页默认仅呈现账号与严格均值两列，点击任一账号即可展开全文、来源证据与高级分析图表。</span>
+            <strong>粉丝数单独显示</strong>
+            <span>首页直接显示均值和粉丝数。即使粉丝数暂时无法获取，仍能看到已核实的平均浏览量。</span>
           </div>
         </div>
       </div>
@@ -279,7 +291,7 @@
 
             <div class="job-actions">
               <button type="button" id="btn-job-cancel" class="btn btn-danger-ghost btn-sm hidden">取消任务</button>
-              <button type="button" id="btn-job-retry" class="btn btn-secondary btn-sm hidden">仅重试未完整</button>
+              <button type="button" id="btn-job-retry" class="btn btn-secondary btn-sm hidden">重试缺失项</button>
               <button type="button" id="btn-open-folder" class="btn btn-secondary btn-sm">打开目录</button>
               <div class="dropdown" id="export-dropdown">
                 <button
@@ -293,7 +305,7 @@
                 </button>
                 <div id="export-menu" class="dropdown-menu hidden" role="menu">
                   <button type="button" class="dropdown-item" role="menuitem" data-format="summary.csv">
-                    <strong>账号均值汇总</strong>
+                    <strong>均值和粉丝数</strong>
                     <span>summary.csv</span>
                   </button>
                   <button type="button" class="dropdown-item" role="menuitem" data-format="all_posts.csv">
@@ -305,7 +317,7 @@
                     <span>report.html</span>
                   </button>
                   <button type="button" class="dropdown-item" role="menuitem" data-format="batch.json">
-                    <strong>完整原始数据</strong>
+                    <strong>批次数据</strong>
                     <span>batch.json</span>
                   </button>
                 </div>
@@ -324,11 +336,11 @@
           </div>
         </section>
 
-        <!-- 默认两列均值表卡片 -->
+        <!-- 首页账号汇总 -->
         <section class="card results-card" aria-labelledby="results-table-heading">
           <div class="results-toolbar">
             <div class="results-title-wrap">
-              <h3 id="results-table-heading" class="card-title">原创帖平均浏览量</h3>
+              <h3 id="results-table-heading" class="card-title">平均浏览量与粉丝数</h3>
               <span id="results-filter-summary" class="field-hint"></span>
             </div>
 
@@ -342,14 +354,18 @@
               >
               <select id="account-status-filter" class="select select-sm" aria-label="按状态筛选">
                 <option value="all">全部状态</option>
-                <option value="complete">仅完整均值</option>
+                <option value="complete">仅已核实均值</option>
+                <option value="reference">仅镜像参考</option>
                 <option value="incomplete">不完整 / 失败</option>
+                <option value="missing_followers">缺少粉丝数</option>
                 <option value="active">排队 / 进行中</option>
               </select>
               <select id="account-sort-select" class="select select-sm" aria-label="排序方式">
                 <option value="default">默认顺序</option>
-                <option value="avg_desc">平均浏览：高 → 低</option>
-                <option value="avg_asc">平均浏览：低 → 高</option>
+                <option value="avg_desc">均值从高到低</option>
+                <option value="avg_asc">均值从低到高</option>
+                <option value="followers_desc">粉丝数从高到低</option>
+                <option value="followers_asc">粉丝数从低到高</option>
                 <option value="name_asc">账号名：A → Z</option>
               </select>
               <button type="button" id="btn-toggle-compare" class="btn btn-ghost btn-sm hidden">
@@ -357,6 +373,8 @@
               </button>
             </div>
           </div>
+
+          <p class="reference-note hidden" id="reference-note"></p>
 
           <!-- 可折叠多账号对比区（>=2 账号时可展开） -->
           <div id="compare-section" class="compare-section hidden">
@@ -373,13 +391,14 @@
             <div id="compare-table-host" class="compare-table-wrap"></div>
           </div>
 
-          <!-- 默认核心两列表 -->
+          <!-- 均值和粉丝数始终在展开行之外 -->
           <div class="table-scroll">
             <table class="summary-table" id="summary-table">
               <thead>
                 <tr>
                   <th scope="col" class="col-account">账号</th>
                   <th scope="col" class="col-mean" id="col-mean-header">最近 10 条原创帖平均浏览量</th>
+                  <th scope="col" class="col-followers">粉丝数</th>
                 </tr>
               </thead>
               <tbody id="summary-tbody"></tbody>
@@ -391,7 +410,7 @@
           </div>
 
           <div class="results-footnote">
-            点击任意账号行可展开最近 <span id="footnote-n">10</span> 条原创主帖的浏览明细与核实来源；完整模式另含全文与分析。未知指标显示「— / 不完整」，已确认的 0 浏览保留为 0。
+            点击账号展开最近 <span id="footnote-n">10</span> 条帖子明细。按均值排序时，已核实均值在前，镜像参考值单独排序，空缺在最后。粉丝数为抓取时的快照，镜像来源会单独标注。
           </div>
         </section>
       </div>

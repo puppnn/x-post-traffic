@@ -129,7 +129,7 @@ class AverageModeTests(unittest.TestCase):
             self.assertEqual(job["capture_mode"], "average")
             self.assertEqual([p.name for p in Path(job["output_dir"]).iterdir()], ["summary.csv"])
             header = render_exports(job, "summary.csv")["summary.csv"].splitlines()[0].lstrip("\ufeff")
-            self.assertEqual(header, "username,average_views,requested_count,status")
+            self.assertEqual(header, "username,average_views,followers_count,reference_average_views,followers_source,requested_count,status")
             with self.assertRaises(CollectorError):
                 manager.start("ExampleUser", 10, folder / "results", capture_mode="invalid")
 

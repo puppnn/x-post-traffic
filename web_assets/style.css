@@ -294,6 +294,8 @@ a:hover {
   flex-direction: column;
   gap: 16px;
   min-width: 0;
+  /* Reordering the results above setup must not anchor the screen to setup. */
+  overflow-anchor: none;
 }
 
 .main-content {
@@ -301,6 +303,22 @@ a:hover {
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+#btn-go-setup,
+.compact-metric-label {
+  display: none;
+}
+
+.capture-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 106px;
+  gap: 8px;
+}
+
+.capture-controls .select {
+  margin-top: 6px;
+  font-weight: 400;
 }
 
 /* 卡片通用样式 */
@@ -898,6 +916,17 @@ a:hover {
   color: var(--text-muted);
 }
 
+.queue-metrics {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-top: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
 .queue-error {
   margin-top: 4px;
   font-size: 11.5px;
@@ -1085,7 +1114,7 @@ a:hover {
 }
 
 .job-header-card {
-  padding: 16px 18px;
+  padding: 13px 18px;
 }
 
 .job-header-main {
@@ -1132,6 +1161,13 @@ a:hover {
 .mono-path {
   color: var(--text-secondary);
   word-break: break-all;
+}
+
+#job-output-dir {
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .job-actions {
@@ -1221,7 +1257,7 @@ a:hover {
   color: var(--text-muted);
 }
 
-/* 默认两列均值表卡片 */
+/* 首页账号汇总 */
 .results-card {
   overflow: hidden;
 }
@@ -1319,7 +1355,7 @@ a:hover {
   text-align: right;
 }
 
-/* 核心两列表 */
+/* 关键数据与明细 */
 .table-scroll {
   overflow-x: auto;
 }
@@ -1351,9 +1387,18 @@ a:hover {
   text-align: left;
 }
 
-.summary-table thead th.col-mean {
+#summary-table {
+  table-layout: fixed;
+}
+
+.summary-table thead th.col-mean,
+.summary-table thead th.col-followers {
   text-align: right;
-  width: 42%;
+  width: 31%;
+}
+
+.summary-table thead th.col-followers {
+  width: 24%;
 }
 
 .account-row {
@@ -1370,9 +1415,10 @@ a:hover {
 }
 
 .account-row td {
-  padding: 14px 18px;
+  padding: 12px 18px;
   border-bottom: 1px solid var(--border-light);
   vertical-align: middle;
+  overflow-wrap: anywhere;
 }
 
 .account-cell-inner {
@@ -1428,16 +1474,74 @@ a:hover {
   color: var(--text-muted);
 }
 
-.mean-cell {
+.mean-cell,
+.followers-cell {
   text-align: right;
 }
 
-.mean-value-strict {
+.mean-value-strict,
+.mean-value-reference,
+.followers-value {
   font-size: 19px;
   font-weight: 700;
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
+}
+
+.mean-value-strict {
+  color: var(--brand-hover);
+}
+
+.reference-note {
+  margin: 0;
+  padding: 10px 16px;
+  background: var(--warning-soft);
+  color: #92400e;
+  border-bottom: 1px solid var(--warning-border);
+  font-size: 12.5px;
+}
+
+.reference-metric {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  color: #92400e;
+}
+
+.reference-label {
+  background: var(--warning-soft);
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-sm);
+  padding: 1px 6px;
+  font-weight: 600;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.mean-value-reference, .mirror-count, .mirror-count strong {
+  color: #92400e;
+  font-weight: 600;
+}
+
+.queue-metrics .reference-metric {
+  align-items: flex-start;
+}
+
+.queue-metrics .mean-value-reference {
+  font-size: 15px;
+}
+
+.followers-source {
+  display: block;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.followers-missing {
+  font-size: 13px;
+  color: var(--text-muted);
 }
 
 .mean-value-missing {
@@ -1462,7 +1566,7 @@ a:hover {
 }
 
 /* 展开的账号详情抽屉 */
-.detail-row td {
+.detail-row > td {
   padding: 0;
   border-bottom: 1px solid var(--border-default);
   background: #fbfcfe;
@@ -1925,7 +2029,8 @@ a:hover {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-width: 380px;
+  max-width: min(380px, calc(100vw - 40px));
+  pointer-events: none;
 }
 
 .toast {
@@ -2056,11 +2161,28 @@ a:hover {
   .charts-grid {
     grid-template-columns: 1fr;
   }
+
+  .account-row td,
+  #summary-table > thead th {
+    padding: 11px 12px;
+  }
 }
 
 @media (max-width: 920px) {
   .workspace {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .main-content:has(#job-workspace:not(.hidden)) {
+    order: -1;
+  }
+
+  #btn-go-setup {
+    display: inline-flex;
+  }
+
+  #setup-heading, .account-row, .rail-tabs {
+    scroll-margin-top: 120px;
   }
 
   .topbar-inner {
@@ -2076,7 +2198,128 @@ a:hover {
     grid-template-columns: 1fr;
   }
 
-  .summary-table thead th.col-mean {
-    width: auto;
+  .topbar-actions {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+}
+
+@media (max-width: 620px) {
+  .workspace {
+    padding: 10px;
+  }
+
+  .brand-subtitle,
+  .job-meta-row .mono-path,
+  #job-accounts-progress + .meta-sep {
+    display: none;
+  }
+
+  .topbar-inner {
+    gap: 6px;
+    padding: 8px 12px;
+  }
+
+  .brand-icon {
+    width: 28px;
+    height: 28px;
+  }
+
+  .topbar-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .topbar-actions .btn,
+  .live-status-pill {
+    padding: 5px 6px;
+    font-size: 12px;
+  }
+
+  .job-workspace {
+    gap: 10px;
+  }
+
+  .job-header-main {
+    display: block;
+  }
+
+  .job-title, .mean-value-strict, .mean-value-reference, .followers-value {
+    font-size: 16px;
+  }
+
+  .reference-metric {
+    align-items: flex-start;
+  }
+
+  .job-header-card, .results-toolbar, .detail-panel {
+    padding: 12px;
+  }
+
+  .job-meta-row, .job-title-row, .job-actions {
+    gap: 5px;
+  }
+
+  .job-actions {
+    margin-top: 10px;
+    justify-content: flex-end;
+  }
+
+  .results-controls {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+    gap: 6px;
+  }
+
+  .results-controls .select-sm, .results-controls .search-input {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .results-controls .search-input {
+    grid-column: 1 / -1;
+  }
+
+  #summary-table, #summary-tbody, .detail-row, .detail-row > td {
+    display: block;
+    width: 100%;
+  }
+
+  #summary-table > thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+
+  .account-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+    border-bottom: 1px solid var(--border-default);
+    padding: 12px;
+    gap: 8px;
+  }
+
+  .account-row > td {
+    padding: 0;
+    border: 0;
+    text-align: left;
+  }
+
+  .account-row > td:first-child {
+    grid-column: 1 / -1;
+  }
+
+  .compact-metric-label {
+    display: block;
+    color: var(--text-muted);
+    font-size: 12px;
+  }
+
+  .followers-source {
+    display: inline-block;
+    margin-left: 5px;
   }
 }

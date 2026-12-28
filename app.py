@@ -79,7 +79,8 @@ def main() -> int:
     parser.add_argument("profiles", nargs="*", help="主页或用户名（可多个）")
     parser.add_argument("--profiles-file", type=Path)
     parser.add_argument("--count", type=int, default=10)
-    parser.add_argument("--mode", choices=("average", "full"), default="average", help="默认仅均值；full保留正文、互动和分析")
+    parser.add_argument("--mode", choices=("average", "full"), default="average", help="默认均值和粉丝数，full保留正文、互动和分析")
+    parser.add_argument("--account-concurrency", type=int, choices=range(1, 5), default=2, help="同时处理的账号数，默认2")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--cli", action="store_true")
     parser.add_argument("--gui", action="store_true")
@@ -97,7 +98,8 @@ def main() -> int:
             profiles += "\n" + args.profiles_file.read_text(encoding="utf-8-sig")
         if args.cli or profiles and not args.gui:
             manager = JobManager(args.state_dir or state_root())
-            job = manager.start(profiles, args.count, args.output, capture_mode=args.mode)
+            job = manager.start(profiles, args.count, args.output, capture_mode=args.mode,
+                                account_concurrency=args.account_concurrency)
             previous = None
             while True:
                 job = manager.wait(job["id"], timeout=0.5)
@@ -108,9 +110,17 @@ def main() -> int:
                 if job["status"] not in {"queued", "running"}:
                     break
             for account in job["accounts"]:
-                value = (account.get("result") or {}).get("average_views")
+                result = account.get("result") or {}
+                value = result.get("average_views")
+                fans = result.get("followers_count")
                 if sys.stdout:
-                    print(f"@{account['username']} | " + (f"{value:,.2f}" if value is not None else "不完整"))
+                    reference = result.get("reference_average_views")
+                    mean_text = f"{value:,.2f}" if value is not None else "不完整"
+                    if value is None and reference is not None:
+                        mean_text = f"{reference:,.2f}（镜像参考 · 未核实）"
+                    print(f"@{account['username']} | 平均浏览量 " + mean_text +
+                          " | 粉丝数 " + (f"{fans:,}" if fans is not None else "未知") +
+                          ("（镜像快照）" if result.get("followers_source") == "mirror" else ""))
             if sys.stdout:
                 print("结果目录：" + job["output_dir"])
             return 0 if job["status"] == "completed" else 2

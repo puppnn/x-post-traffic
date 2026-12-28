@@ -173,7 +173,8 @@ class V2CollectorTests(unittest.TestCase):
         self.assertTrue(post["is_quote"])
 
 
-def fake_result(profile, count, output_root=None, cancel=None, event=lambda e: None, capture_mode="average"):
+def fake_result(profile, count, output_root=None, cancel=None, event=lambda e: None, capture_mode="average",
+                request_gate=None):
     username = profile.rsplit("/", 1)[-1]
     if username == "BadAccount":
         raise CollectorError("模拟账号不可公开读取")

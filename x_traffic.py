@@ -142,6 +142,31 @@ def mapping(value):
     return value if isinstance(value, dict) else {}
 
 
+def exact_counter(value) -> int | None:
+    """Never expand a rounded label such as 54.3K into an invented exact count."""
+    if type(value) is int:
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) <= 24 and re.fullmatch(r"[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+", text):
+            return int(text.replace(",", ""))
+    return None
+
+
+def user_followers(user: dict, username: str) -> int | None:
+    legacy = mapping(user.get("legacy"))
+    handle = mapping(user.get("core")).get("screen_name") or legacy.get("screen_name") or user.get("screen_name")
+    if not isinstance(handle, str) or handle.casefold() != username.casefold():
+        return None
+    for value in (mapping(user.get("relationship_counts")).get("followers"),
+                  legacy.get("followers_count"), user.get("followers_count"),
+                  mapping(user.get("public_metrics")).get("followers_count")):
+        count = exact_counter(value)
+        if count is not None:
+            return count
+    return None
+
+
 def native_post(tweet: dict, username: str, *, minimal=False) -> dict | None:
     tweet = mapping(tweet)
     legacy = mapping(tweet.get("legacy"))
@@ -193,6 +218,10 @@ def native_post(tweet: dict, username: str, *, minimal=False) -> dict | None:
 
 
 def parse_native_post(html: str, username: str, post_id: str, *, minimal=False) -> dict:
+    return parse_native_detail(html, username, post_id, minimal=minimal)[0]
+
+
+def parse_native_detail(html: str, username: str, post_id: str, *, minimal=False) -> tuple[dict, int | None]:
     for payload in native_payloads(html):
         for node in walk_dicts(payload):
             if node.get("__typename") == "TweetWithVisibilityResults":
@@ -203,15 +232,25 @@ def parse_native_post(html: str, username: str, post_id: str, *, minimal=False) 
                     continue  # A partial reference is not a verified metric snapshot.
                 post = native_post(node, username, minimal=minimal)
                 if post is not None:
-                    return post
+                    author = mapping(mapping(mapping(node.get("core")).get("user_results")).get("result"))
+                    return post, user_followers(author, username)
+    if "entry-client-logged-out" in html and "__INITIAL_DATA__" in html and "tweet_results" not in html:
+        raise CollectorError("X 仅返回需要 JavaScript 加载的页面，未提供可核实的原帖数据。")
     raise CollectorError("原帖未返回可解析的公开数据（可能要求登录或页面结构改变）。")
 
 
 def parse_native_timeline(html: str, username: str, *, minimal=False) -> list[dict]:
+    return parse_native_profile(html, username, minimal=minimal)[0]
+
+
+def parse_native_profile(html: str, username: str, *, minimal=False) -> tuple[list[dict], int | None]:
     posts = {}
+    followers = None
     for payload in native_payloads(html):
         for instruction in walk_dicts(payload):
             kind = instruction.get("__typename")
+            if followers is None and (kind == "User" or (kind is None and "relationship_counts" in instruction)):
+                followers = user_followers(instruction, username)
             if kind not in {"TimelinePinEntry", "TimelineAddEntries"}:
                 continue
             raw = [instruction.get("entry")] if kind == "TimelinePinEntry" else instruction.get("entries")
@@ -230,10 +269,28 @@ def parse_native_timeline(html: str, username: str, *, minimal=False) -> list[di
                     if post:
                         post["pinned"] = kind == "TimelinePinEntry"
                         posts[post["post_id"]] = post
-    return sorted(posts.values(), key=lambda p: int(p["post_id"]), reverse=True)
+    return sorted(posts.values(), key=lambda p: int(p["post_id"]), reverse=True), followers
 
 
 def parse_mirror_timeline(html: str, username: str, *, minimal=False) -> tuple[list[dict], str | None]:
+    return parse_mirror_page(html, username, minimal=minimal)[:2]
+
+
+def mirror_followers(soup: BeautifulSoup, username: str) -> int | None:
+    handle = soup.select_one(".profile-card-username")
+    if not handle or handle.get_text(strip=True).lstrip("@").casefold() != username.casefold():
+        return None
+    counter = soup.select_one(".profile-statlist .followers .profile-stat-num")
+    if counter is None:
+        return None
+    link = counter.find_parent("a", href=True)
+    if link and link["href"].rstrip("/").casefold() != f"/{username.casefold()}/followers":
+        return None
+    count = exact_counter(counter.get("title"))
+    return count if count is not None else exact_counter(counter.get_text(strip=True))
+
+
+def parse_mirror_page(html: str, username: str, *, minimal=False) -> tuple[list[dict], str | None, int | None, bool]:
     soup = BeautifulSoup(html, "html.parser")
     posts = {}
     for item in soup.select(".timeline-item"):
@@ -257,16 +314,19 @@ def parse_mirror_timeline(html: str, username: str, *, minimal=False) -> tuple[l
             "is_quote": bool(item.select_one(".quote, .quote-link, .quote-unavailable")),
             "classification_verified": False,
         }
+        icon = item.select_one(".tweet-stats .icon-views")
+        mirror_views = exact_counter(icon.parent.get_text(" ", strip=True)) if icon else None
+        post["mirror_views"] = mirror_views
         if not minimal:
-            post.update(text=content.get_text(" ", strip=True), quotes=None, bookmarks=None)
-        for metric, icon_class in (() if minimal else (("views", "icon-views"), ("likes", "icon-heart"),
-                                   ("reposts", "icon-retweet"), ("replies", "icon-comment"))):
-            icon = item.select_one(".tweet-stats ." + icon_class)
-            post[metric] = number(icon.parent.get_text(" ", strip=True), blank_as_zero=metric != "views") if icon else None
+            post.update(text=content.get_text(" ", strip=True), quotes=None, bookmarks=None, views=mirror_views)
+            for metric, icon_class in (("likes", "icon-heart"), ("reposts", "icon-retweet"), ("replies", "icon-comment")):
+                icon = item.select_one(".tweet-stats ." + icon_class)
+                post[metric] = number(icon.parent.get_text(" ", strip=True)) if icon else None
         posts[post["post_id"]] = post
     next_link = soup.select_one(".show-more a[href*='cursor=']")
-    return sorted(posts.values(), key=lambda p: int(p["post_id"]), reverse=True), (
-        next_link.get("href") if next_link else None)
+    has_entries = bool(posts) or soup.select_one(".timeline-item a.tweet-link[href]") is not None
+    return (sorted(posts.values(), key=lambda p: int(p["post_id"]), reverse=True),
+            next_link.get("href") if next_link else None, mirror_followers(soup, username), has_entries)
 
 
 def mirror_has_entries(html: str) -> bool:
@@ -480,7 +540,12 @@ def markdown_table(result: dict) -> str:
     summary = result["summary"]
     if result.get("schema_version", 1) >= 2:
         mean = result.get("average_views")
-        lines += ["", "正式原创帖平均浏览量：" + (str(mean) if mean is not None else "不完整，不计算") + "。", ""]
+        fans = result.get("followers_count")
+        lines[3:3] = ["原创帖平均浏览量 " + (str(mean) if mean is not None else "不完整，不计算") +
+                      " · 粉丝数 " + (str(fans) if fans is not None else "未知") +
+                      ("（镜像快照）" if result.get("followers_source") == "mirror" else ""), ""]
+        if result.get("reference_average_views") is not None:
+            lines[5:5] = [f"镜像参考均值 {result['reference_average_views']}（候选帖未经 X 完整核实）", ""]
     else:
         lines += ["", f"已知浏览量合计：{summary['views_total']}；均值：{summary['views_mean']}；中位数：{summary['views_median']}。", ""]
     lines += ["- " + warning for warning in result["warnings"]]
@@ -489,7 +554,7 @@ def markdown_table(result: dict) -> str:
 
 def save_result(result: dict, directory: Path):
     (directory / "posts.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    fields = ["post_id", "username", "published_at", "text", *METRICS,
+    fields = ["post_id", "username", "published_at", "text", *METRICS, "mirror_views",
               "url", "source", "fetched_at", "verification_error", "evidence",
               "is_reply", "is_quote", "is_repost", "classification_verified"]
     with (directory / "posts.csv").open("w", encoding="utf-8-sig", newline="") as stream:

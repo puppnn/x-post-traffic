@@ -176,6 +176,12 @@
 
   function accountBadgeMeta(acc) {
     if (!acc) return { label: "未知", cls: "badge-neutral" };
+    if (getReferenceAverage(acc.result) !== null) {
+      return { label: "待核实", cls: "badge-warning" };
+    }
+    if (hasStrictCompleteMean(acc) && needsFollowers(acc.result)) {
+      return { label: "均值已核实", cls: "badge-success" };
+    }
     if (acc.status === "completed") {
       if (acc.result && acc.result.complete === true && isKnownNumber(acc.result.average_views)) {
         return { label: "已核实完整", cls: "badge-success" };
@@ -221,12 +227,61 @@
     return acc ? isKnownNumber(getStrictAverageViews(acc.result)) : false;
   }
 
+  // Reference values are display-only. Never substitute them in the strict helper.
+  function getReferenceAverage(result) {
+    if (!result || getStrictAverageViews(result) !== null) return null;
+    var value = result.reference_average_views;
+    return isKnownNumber(value) && value >= 0 ? value : null;
+  }
+
+  function referenceExplanation(n) {
+    return "镜像参考值按镜像识别的最近 " + n + " 条候选原创帖计算，未经 X 核实，不是正式均值。";
+  }
+
+  function referenceMetric(value) {
+    var wrap = el("span", "reference-metric");
+    wrap.appendChild(el("strong", "mean-value-reference", formatMean(value)));
+    wrap.appendChild(el("span", "reference-label", "镜像参考 · 未核实"));
+    return wrap;
+  }
+
+  function isNativePost(post) {
+    if (post.classification_verified !== true || post.is_quote || post.is_repost || post.is_reply) return false;
+    return post.source === "x_original" || (post.source === "x_profile" &&
+      post.verification_method === "x_profile_native" && post.native_profile_complete === true);
+  }
+
+  function hasMirrorCount(post) {
+    return Number.isSafeInteger(post.mirror_views) && post.mirror_views >= 0;
+  }
+
+  function getFollowers(result) {
+    var count = result && result.followers_count;
+    return Number.isSafeInteger(count) && count >= 0 ? count : null;
+  }
+
+  function needsFollowers(result) {
+    return result && "followers_count" in result && getFollowers(result) === null;
+  }
+
+  function followersLabel(result) {
+    var count = getFollowers(result);
+    if (count !== null) return formatInt(count);
+    return result && "followers_count" in result ? "未获取" : "—";
+  }
+
+  function runningUsers(job) {
+    if (!job) return [];
+    if (Array.isArray(job.running_usernames)) return job.running_usernames;
+    return job.current_username ? [job.current_username] : [];
+  }
+
   function hasRetryableAccounts(job) {
     if (!job || isJobActiveStatus(job.status)) return false;
     var accounts = Array.isArray(job.accounts) ? job.accounts : [];
     if (accounts.length > 0) {
       return accounts.some(function (acc) {
-        return !hasStrictCompleteMean(acc);
+        return !hasStrictCompleteMean(acc) || needsFollowers(acc.result);
       });
     }
     return job.status === "partial" || job.status === "failed" || job.status === "cancelled";
@@ -685,6 +740,7 @@
         profiles: profiles,
         count: count,
         capture_mode: dom.captureMode.value,
+        account_concurrency: Number(dom.accountConcurrency.value),
         output_root: outputRoot
       }
     })
@@ -692,13 +748,10 @@
         var job = data.job;
         if (!job) throw new Error("服务端未返回任务信息");
         state.activeJobId = isJobActiveStatus(job.status) ? job.id : null;
-        state.selectedJobId = job.id;
-        state.selectedJob = job;
-        state.lastRenderedJobFingerprint = "";
+        ++state.jobLoadSeq;
         upsertJobInList(job);
         switchRailTab("queue");
-        renderAll();
-        showToast("已开始批次抓取（最近 " + job.count + " 条原创主帖）", "success");
+        showJob(job);
         if (state.activeJobId) {
           startPolling();
         }
@@ -759,8 +812,9 @@
         if (!stillActive) {
           state.activeJobId = null;
           stopPolling();
-          var meta = statusMeta(job.status);
-          showToast(batchLabel(job) + " 状态：" + meta.label, job.status === "completed" ? "success" : "warning");
+          if (state.selectedJobId !== job.id) {
+            showToast(batchLabel(job) + " · " + statusMeta(job.status).label, job.status === "completed" ? "success" : "warning");
+          }
           refreshHistoryList();
         }
 
@@ -796,19 +850,33 @@
         if (seq !== state.jobLoadSeq) return;
         var job = data.job;
         if (!job) return;
-        state.selectedJob = job;
-        state.lastRenderedJobFingerprint = "";
         upsertJobInList(job);
 
         if (isJobActiveStatus(job.status)) {
           state.activeJobId = job.id;
           if (!state.pollTimer) startPolling();
         }
-        renderAll();
+        showJob(job);
       })
       .catch(function (err) {
         showToast(err.message || "加载批次详情失败", "error");
       });
+  }
+
+  function showJob(job) {
+    // A previous search or an active-only filter can hide a new batch entirely.
+    if (!state.selectedJob || state.selectedJob.id !== job.id) {
+      state.accountSearch = dom.accountSearchInput.value = "";
+      state.accountStatusFilter = dom.accountStatusFilter.value = "all";
+      state.compareOpen = false;
+    }
+    state.selectedJobId = job.id;
+    state.selectedJob = job;
+    state.lastRenderedJobFingerprint = "";
+    renderAll();
+    if (window.matchMedia("(max-width: 920px)").matches) {
+      window.scrollTo(0, 0);
+    }
   }
 
   function refreshHistoryList() {
@@ -878,13 +946,10 @@
         var newJob = data.job;
         if (!newJob) throw new Error("未返回新的重试任务");
         state.activeJobId = isJobActiveStatus(newJob.status) ? newJob.id : null;
-        state.selectedJobId = newJob.id;
-        state.selectedJob = newJob;
-        state.lastRenderedJobFingerprint = "";
+        ++state.jobLoadSeq;
         upsertJobInList(newJob);
         switchRailTab("queue");
-        renderAll();
-        showToast("已创建重试批次（仅重试未完整账号，保留原批次）", "success");
+        showJob(newJob);
         if (state.activeJobId) {
           startPolling();
         }
@@ -1009,7 +1074,8 @@
       var activeJob = state.jobs.find(function (j) { return j.id === state.activeJobId; }) || state.selectedJob;
       var done = activeJob && isKnownNumber(activeJob.completed_accounts) ? activeJob.completed_accounts : 0;
       var total = activeJob && isKnownNumber(activeJob.total_accounts) ? activeJob.total_accounts : 0;
-      var cur = activeJob && activeJob.current_username ? (" @" + activeJob.current_username) : "";
+      var activeCount = runningUsers(activeJob).length;
+      var cur = activeCount > 1 ? " · " + activeCount + " 个并发" : "";
       updateLiveStatusPill("is-running", "抓取中 " + done + "/" + total + cur);
     } else {
       updateLiveStatusPill("is-idle", "本地就绪");
@@ -1021,11 +1087,10 @@
     if (!isJobActiveStatus(job.status)) return 100;
     var base = job.completed_accounts || 0;
     var accounts = Array.isArray(job.accounts) ? job.accounts : [];
-    var runningAcc = accounts.find(function (a) { return a.status === "running"; });
-    var frac = 0;
-    if (runningAcc && runningAcc.progress && runningAcc.progress.total > 0) {
-      frac = Math.min(0.95, (runningAcc.progress.current || 0) / runningAcc.progress.total);
-    }
+    var frac = accounts.reduce(function (sum, acc) {
+      if (acc.status !== "running" || !acc.progress || !(acc.progress.total > 0)) return sum;
+      return sum + Math.min(0.95, (acc.progress.current || 0) / acc.progress.total);
+    }, 0);
     return Math.max(2, Math.min(99, Math.round(((base + frac) / job.total_accounts) * 100)));
   }
 
@@ -1071,6 +1136,16 @@
       top.appendChild(el("span", "badge " + badgeMeta.cls, badgeMeta.label));
       item.appendChild(top);
 
+      if (acc.result) {
+        var metrics = el("div", "queue-metrics num");
+        var reference = getReferenceAverage(acc.result);
+        metrics.appendChild(reference !== null ? referenceMetric(reference)
+          : el("span", "", "平均浏览 " + formatMean(getStrictAverageViews(acc.result))));
+        var mirrored = acc.result.followers_source === "mirror" && getFollowers(acc.result) !== null;
+        metrics.appendChild(el("span", "", "粉丝 " + followersLabel(acc.result) + (mirrored ? "（镜像）" : "")));
+        item.appendChild(metrics);
+      }
+
       var sub = el("div", "queue-sub");
       var progText = "";
       if (acc.progress && acc.progress.total > 0) {
@@ -1082,7 +1157,7 @@
       if (progText && acc.message) {
         sub.appendChild(el("span", "num", progText));
       }
-      item.appendChild(sub);
+      if (!acc.result || (!hasStrictCompleteMean(acc) && getReferenceAverage(acc.result) === null)) item.appendChild(sub);
 
       if (acc.error) {
         item.appendChild(el("div", "queue-error", acc.error));
@@ -1171,15 +1246,16 @@
     var n = job.count || 10;
     var accounts = Array.isArray(job.accounts) ? job.accounts : [];
 
-    dom.jobTitle.textContent = batchLabel(job);
+    dom.jobTitle.textContent = job.retry_of ? "重试批次 · " + formatIsoDateTime(job.created_at) : batchLabel(job);
     var st = statusMeta(job.status);
     dom.jobStatusBadge.className = "badge " + st.cls;
     dom.jobStatusBadge.textContent = st.label;
 
-    dom.jobCountPill.textContent = "最近 " + n + " 条原创主帖 · " + (job.capture_mode === "average" ? "仅均值" : "完整模式");
+    dom.jobCountPill.textContent = "最近 " + n + " 条原创帖 · " + (job.capture_mode === "average" ? "轻量模式" : "完整模式");
     dom.jobCreatedAt.textContent = "创建于 " + formatIsoDateTime(job.created_at);
     dom.jobAccountsProgress.textContent = "账号进度 " + (job.completed_accounts || 0) + " / " + (job.total_accounts || accounts.length);
     dom.jobOutputDir.textContent = job.output_dir || "—";
+    dom.jobOutputDir.title = job.output_dir || "";
 
     var isActive = isJobActiveStatus(job.status);
     dom.btnJobCancel.classList.toggle("hidden", !isActive);
@@ -1188,16 +1264,23 @@
 
     if (isActive) {
       dom.jobLiveBanner.classList.remove("hidden");
-      var curInfo = job.current_username ? ("正在处理 @" + job.current_username + " — ") : "";
-      dom.jobLiveMessage.textContent = curInfo + (job.message || "正在采集与核实原帖…");
+      var running = runningUsers(job);
+      dom.jobLiveMessage.textContent = running.length > 0
+        ? "正在抓取 @" + running.join("、@")
+        : job.message || "正在采集与核实原帖…";
       dom.jobProgressBar.style.width = computeJobPercent(job) + "%";
     } else {
       dom.jobLiveBanner.classList.add("hidden");
     }
 
-    // 动态同步 N 到默认两列表头与脚注
-    dom.colMeanHeader.textContent = "最近 " + n + " 条原创帖平均浏览量";
+    // 动态同步 N 到表头与脚注
     dom.footnoteN.textContent = String(n);
+    var hasReference = accounts.some(function (acc) { return getReferenceAverage(acc.result) !== null; });
+    dom.colMeanHeader.textContent = "最近 " + n + " 条原创帖平均浏览量" + (hasReference ? "（含镜像参考）" : "");
+    var referenceNote = $("reference-note");
+    referenceNote.classList.toggle("hidden", !hasReference);
+    referenceNote.textContent = hasReference ? referenceExplanation(n) +
+      (isActive ? "" : " 可点“重试缺失项”重新核实。") : "";
 
     // 多账号对比入口（>=2 账号显示）
     var canCompare = accounts.length >= 2 && job.capture_mode !== "average";
@@ -1253,6 +1336,11 @@
 
       var r = acc.result;
       var a = r && r.analysis ? r.analysis : null;
+      if (getReferenceAverage(r) !== null) {
+        var posts = Array.isArray(r.posts) ? r.posts : [];
+        a = computeDescriptiveStats(posts.filter(isNativePost));
+        a.sample_count = posts.length;
+      }
       var strictVal = getStrictAverageViews(r);
       var strictText = isKnownNumber(strictVal) ? formatMean(strictVal) : "— / 不完整";
       tr.appendChild(el("td", "num", strictText));
@@ -1285,8 +1373,14 @@
       if (state.accountStatusFilter === "complete") {
         return hasStrictCompleteMean(acc);
       }
+      if (state.accountStatusFilter === "reference") {
+        return getReferenceAverage(acc.result) !== null;
+      }
       if (state.accountStatusFilter === "incomplete") {
-        return !isJobActiveStatus(acc.status) && !hasStrictCompleteMean(acc);
+        return !isJobActiveStatus(acc.status) && (!hasStrictCompleteMean(acc) || needsFollowers(acc.result));
+      }
+      if (state.accountStatusFilter === "missing_followers") {
+        return needsFollowers(acc.result);
       }
       if (state.accountStatusFilter === "active") {
         return isJobActiveStatus(acc.status);
@@ -1294,11 +1388,16 @@
       return true;
     });
 
-    if (state.accountSort === "avg_desc" || state.accountSort === "avg_asc") {
-      var dir = state.accountSort === "avg_desc" ? -1 : 1;
+    if (/^(avg|followers)_(desc|asc)$/.test(state.accountSort)) {
+      var dir = state.accountSort.endsWith("_desc") ? -1 : 1;
+      var metric = state.accountSort.startsWith("followers_") ? getFollowers : getStrictAverageViews;
       filtered.sort(function (a, b) {
-        var aVal = getStrictAverageViews(a.result);
-        var bVal = getStrictAverageViews(b.result);
+        var aVal = metric(a.result);
+        var bVal = metric(b.result);
+        if (metric === getStrictAverageViews && aVal === null && bVal === null) {
+          aVal = getReferenceAverage(a.result);
+          bVal = getReferenceAverage(b.result);
+        }
         var aOk = isKnownNumber(aVal);
         var bOk = isKnownNumber(bVal);
         if (aOk && !bOk) return -1;
@@ -1359,11 +1458,15 @@
       tdAccount.appendChild(cellInner);
       tr.appendChild(tdAccount);
 
-      // 列 2：严格最近 N 条原创帖平均浏览量
+      // 正式均值优先，参考值单独标注，二者都没有时显示未取得原因。
       var tdMean = el("td", "mean-cell");
+      tdMean.appendChild(el("span", "compact-metric-label", "最近 " + n + " 条原创帖平均浏览量"));
       var strictMeanVal = getStrictAverageViews(acc.result);
+      var reference = getReferenceAverage(acc.result);
       if (isKnownNumber(strictMeanVal)) {
         tdMean.appendChild(el("span", "mean-value-strict", formatMean(strictMeanVal)));
+      } else if (reference !== null) {
+        tdMean.appendChild(referenceMetric(reference));
       } else {
         var missWrap = el("div", "mean-value-missing");
         missWrap.appendChild(el("span", "mean-dash", "—"));
@@ -1379,6 +1482,19 @@
         tdMean.appendChild(missWrap);
       }
       tr.appendChild(tdMean);
+
+      var tdFollowers = el("td", "followers-cell");
+      tdFollowers.appendChild(el("span", "compact-metric-label", "粉丝数"));
+      var followers = getFollowers(acc.result);
+      var followersValue = el("span", followers === null ? "followers-missing" : "followers-value", followersLabel(acc.result));
+      tdFollowers.appendChild(followersValue);
+      if (followers !== null) {
+        var source = acc.result.followers_source;
+        if (source === "mirror") tdFollowers.appendChild(el("span", "followers-source", "镜像"));
+        if (source === "x_profile") followersValue.title = "来自 X 主页";
+        if (source === "x_post") followersValue.title = "来自 X 原帖作者资料";
+      }
+      tr.appendChild(tdFollowers);
 
       var toggleRow = function () {
         if (state.expandedAccounts.has(key)) {
@@ -1403,7 +1519,7 @@
       if (isExpanded) {
         var detailTr = el("tr", "detail-row");
         var detailTd = el("td");
-        detailTd.colSpan = 2;
+        detailTd.colSpan = 3;
         detailTd.appendChild(buildAccountDetailPanel(job, acc, key));
         detailTr.appendChild(detailTd);
         dom.summaryTbody.appendChild(detailTr);
@@ -1425,7 +1541,10 @@
       var a = acc.result.analysis;
       var req = acc.result.requested_count || targetN;
       if (hasStrictCompleteMean(acc)) {
-        return "已完整核实 " + (a.verified_count || 0) + "/" + req + " 条原创主帖（点击查看" + (acc.result.capture_mode === "average" ? "浏览明细" : "全文与分析") + "）";
+        return "已核实 " + (a.verified_count || 0) + "/" + req + " 条原创帖";
+      }
+      if (getReferenceAverage(acc.result) !== null) {
+        return "候选原创帖 " + req + " 条 · X 已核实 " + (a.verified_count || 0) + "/" + req;
       }
       return "实际样本 " + (a.sample_count || 0) + "/" + req + " 条 · 原帖核实 " + (a.verified_count || 0) + " 条 · 已知浏览 " + (a.known_views_count || 0) + " 条";
     }
@@ -1465,7 +1584,7 @@
         excludedByAge += 1;
         return false;
       }
-      if (prefs.sourceMode === "verified" && post.classification_verified !== true) {
+      if (prefs.sourceMode === "verified" && !isNativePost(post)) {
         excludedBySource += 1;
         return false;
       }
@@ -1494,7 +1613,7 @@
     var timestamps = [];
 
     posts.forEach(function (p) {
-      if (p.classification_verified === true) verifiedCount += 1;
+      if (isNativePost(p)) verifiedCount += 1;
       if (isNewPost(p)) newCount += 1;
       if (isKnownNumber(p.views)) knownViews.push(p.views);
       if (isKnownNumber(p.likes)) { likesTotal += p.likes; likesAny = true; }
@@ -1595,32 +1714,54 @@
     var allPosts = Array.isArray(result.posts) ? result.posts : [];
     var analysis = result.analysis || null;
 
+    var reference = getReferenceAverage(result);
     if (!hasStrictCompleteMean(acc)) {
       var sampleCnt = analysis ? analysis.sample_count : allPosts.length;
-      var verCnt = analysis ? analysis.verified_count : allPosts.filter(function (p) { return p.classification_verified === true; }).length;
+      var verCnt = analysis ? analysis.verified_count : allPosts.filter(isNativePost).length;
       var knownCnt = analysis ? analysis.known_views_count : allPosts.filter(function (p) { return isKnownNumber(p.views); }).length;
-      var reason = "当前结果未满足最近 " + reqN + " 条严格均值口径（实际取得 " + sampleCnt + " 条，原帖核实 " + verCnt + " 条，已知浏览 " + knownCnt + " 条）。系统不以 0 填充未知项，也不以更老帖子替代缺失数据，因此首页均值显示「— / 不完整」。";
+      var reason = reference !== null
+        ? referenceExplanation(reqN) + " 参考均值 " + formatMean(reference) + "，仅使用下方 " + reqN + " 条镜像浏览量。X 数据与镜像快照可能不同。"
+        : "尚未取得完整的 " + reqN + " 条已核实原创帖浏览量。缺失不补零，也不改用更早的帖子。";
+      var verifiedViews = allPosts.filter(function (post) { return isNativePost(post) && isKnownNumber(post.views); }).length;
+      reason += " 已取得 " + sampleCnt + " 条候选帖，X 已核实原创身份 " + verCnt + " 条，" +
+        (reference !== null ? "X 浏览量已核实 " + verifiedViews : "已知浏览 " + knownCnt) + " 条。";
       panel.appendChild(el("div", "callout callout-warning", reason));
     }
 
     if ((result.capture_mode || job.capture_mode || "full") === "average") {
-      panel.appendChild(el("div", "callout callout-info", "仅平均浏览量模式：不采集正文、互动或原始网页。已复用 " +
-        (result.profile_native_reused || 0) + " 条X主页完整原生数据，其余帖子按详情核实。未用镜像浏览量代替官方核实。"));
+      panel.appendChild(el("div", "callout callout-info", "轻量模式未保存正文、互动或原始网页。已复用 " +
+        (result.profile_native_reused || 0) + " 条 X 主页原生数据。镜像浏览量不计入正式均值。"));
       var table = el("table", "summary-table average-post-table");
       var head = el("thead");
       var hr = el("tr");
-      ["发布时间", "浏览量", "核实来源", "原帖"].forEach(function (text) { hr.appendChild(el("th", "", text)); });
+      var includeMirror = reference !== null || allPosts.some(function (post) {
+        return hasMirrorCount(post) && !isNativePost(post);
+      });
+      var columns = includeMirror ? ["镜像浏览量（未核实）", "X 浏览量", "核实来源", "发布时间", "原帖"]
+        : ["发布时间", "浏览量", "核实来源", "原帖"];
+      columns.forEach(function (text) { hr.appendChild(el("th", "", text)); });
       head.appendChild(hr); table.appendChild(head);
       var body = el("tbody");
       allPosts.forEach(function (post) {
         var row = el("tr");
-        row.appendChild(el("td", "", formatIsoDateTime(post.published_at)));
-        row.appendChild(el("td", "num", formatInt(post.views)));
-        var nativeProfile = post.source === "x_profile" && post.verification_method === "x_profile_native" && post.native_profile_complete === true;
-        var source = nativeProfile ? "X主页原生数据 · 已核实" : post.source === "x_original" ? "X原帖详情 · 已核实" : "未核实";
+        var timeCell = el("td", "", formatIsoDateTime(post.published_at));
+        if (includeMirror) {
+          row.appendChild(el("td", "num mirror-count", hasMirrorCount(post) ? formatInt(post.mirror_views) : "—"));
+        } else {
+          row.appendChild(timeCell);
+        }
+        row.appendChild(el("td", "num", formatInt(includeMirror && !isNativePost(post) ? null : post.views)));
+        var source = "未核实";
+        if (isNativePost(post)) {
+          source = (post.source === "x_profile" ? "X 主页" : "X 原帖") +
+            (isKnownNumber(post.views) ? " · 已核实" : " · 浏览量未知");
+        } else if (hasMirrorCount(post) || (post.source === "mirror" && isKnownNumber(post.views))) {
+          source = "镜像参考 · 未核实";
+        }
         var sourceCell = el("td", "", source);
         if (post.verification_error) sourceCell.appendChild(el("div", "field-hint", post.verification_error));
         row.appendChild(sourceCell);
+        if (includeMirror) row.appendChild(timeCell);
         var linkCell = el("td");
         if (isSafeHttpUrl(post.url)) {
           var link = el("a", "", "打开 ↗"); link.href = post.url; link.target = "_blank"; link.rel = "noopener noreferrer"; linkCell.appendChild(link);
@@ -1632,6 +1773,12 @@
       return panel;
     }
 
+    // Keep mirror counts in the detail cards, away from chart and statistics inputs.
+    if (reference !== null) {
+      allPosts = allPosts.map(function (post) {
+        return isNativePost(post) ? post : Object.assign({}, post, { views: null, classification_verified: false });
+      });
+    }
     var prefs = getAccountPrefs(key);
     var scoped = filterAccountPosts(allPosts, prefs);
 
@@ -1666,16 +1813,19 @@
     panel.appendChild(advBox);
 
     // 4. 帖子明细列表
-    panel.appendChild(buildPostsDetailSection(job, key, allPosts, scoped, prefs, reqN));
+    panel.appendChild(buildPostsDetailSection(job, key, allPosts, scoped, prefs, reqN, reference !== null));
 
     return panel;
   }
 
   function buildAdvancedAnalysisBody(job, acc, key, result, allPosts, scoped, prefs) {
     var body = el("div", "advanced-body");
-    body.appendChild(el("p", "sub-section-note", "以下为当前候选样本已知值的描述统计，可按来源筛选；未核实值不用于替代首页严格均值。"));
+    var referenceOnly = getReferenceAverage(result) !== null;
+    body.appendChild(el("p", "sub-section-note", referenceOnly
+      ? "以下浏览量统计与图表只使用 X 已核实的数据，镜像数值仅在明细中列出。"
+      : "以下为当前候选样本已知值的描述统计，可按来源筛选。未核实值不计入正式均值。"));
     var analysis = result.analysis || {};
-    var stats = scoped.isFiltered ? computeDescriptiveStats(scoped.posts) : {
+    var stats = scoped.isFiltered || referenceOnly ? computeDescriptiveStats(scoped.posts) : {
       sample_count: isKnownNumber(analysis.sample_count) ? analysis.sample_count : allPosts.length,
       verified_count: isKnownNumber(analysis.verified_count) ? analysis.verified_count : 0,
       known_views_count: isKnownNumber(analysis.known_views_count) ? analysis.known_views_count : 0,
@@ -1916,12 +2066,13 @@
     return item;
   }
 
-  function buildPostsDetailSection(job, key, allPosts, scoped, prefs, reqN) {
+  function buildPostsDetailSection(job, key, allPosts, scoped, prefs, reqN, hasReference) {
     var wrap = el("div");
 
     var head = el("div", "posts-section-head");
     var titleBlock = el("div");
-    titleBlock.appendChild(el("h4", "sub-section-title", "最近 " + reqN + " 条原创主帖明细（实际 " + allPosts.length + " 条）"));
+    titleBlock.appendChild(el("h4", "sub-section-title", "最近 " + reqN + " 条" +
+      (hasReference ? "候选原创帖" : "原创主帖") + "明细（实际 " + allPosts.length + " 条）"));
     if (scoped.isFiltered) {
       var resetWrap = el("div", "sub-section-note");
       resetWrap.appendChild(document.createTextNode("当前已启用高级口径筛选，显示 " + scoped.posts.length + " 条 "));
@@ -1945,7 +2096,7 @@
     search.setAttribute("aria-label", "搜索帖子正文");
     search.addEventListener("input", function () {
       prefs.postQuery = search.value;
-      renderPostCardsInto(listEl, key, scoped.posts, prefs);
+      renderPostCardsInto(listEl, key, scoped.posts, prefs, hasReference);
     });
     controls.appendChild(search);
 
@@ -1964,7 +2115,7 @@
     });
     sortSel.addEventListener("change", function () {
       prefs.postSort = sortSel.value;
-      renderPostCardsInto(listEl, key, scoped.posts, prefs);
+      renderPostCardsInto(listEl, key, scoped.posts, prefs, hasReference);
     });
     controls.appendChild(sortSel);
     head.appendChild(controls);
@@ -1972,13 +2123,13 @@
 
     var listEl = el("div", "posts-list");
     listEl.style.marginTop = "10px";
-    renderPostCardsInto(listEl, key, scoped.posts, prefs);
+    renderPostCardsInto(listEl, key, scoped.posts, prefs, hasReference);
     wrap.appendChild(listEl);
 
     return wrap;
   }
 
-  function renderPostCardsInto(container, accountKey, scopedPosts, prefs) {
+  function renderPostCardsInto(container, accountKey, scopedPosts, prefs, hasReference) {
     clearNode(container);
     var q = (prefs.postQuery || "").trim().toLowerCase();
 
@@ -2040,7 +2191,7 @@
       var src = sourceMeta(p.source);
       left.appendChild(el("span", "badge " + src.cls, src.label));
 
-      if (p.classification_verified === true) {
+      if (isNativePost(p)) {
         left.appendChild(el("span", "badge badge-success", "已核实原创"));
       } else {
         left.appendChild(el("span", "badge badge-warning", "未核实"));
@@ -2073,12 +2224,15 @@
 
       // 单帖公开指标栏
       var metrics = el("div", "post-metrics");
-      var viewsKnown = isKnownNumber(p.views);
+      var viewsKnown = isKnownNumber(p.views) && (!hasReference || isNativePost(p));
       metrics.appendChild(makeMetricItem(
-        "浏览",
+        hasReference ? "X 浏览量" : p.source === "mirror" ? "镜像浏览量" : "浏览",
         viewsKnown ? formatInt(p.views) : "未知",
         viewsKnown ? "is-views" : "is-unknown"
       ));
+      if (hasMirrorCount(p) && (hasReference || !viewsKnown)) {
+        metrics.appendChild(makeMetricItem("镜像参考 · 未核实", formatInt(p.mirror_views), "mirror-count"));
+      }
       metrics.appendChild(makeMetricItem("点赞", isKnownNumber(p.likes) ? formatInt(p.likes) : "—"));
       metrics.appendChild(makeMetricItem("转发", isKnownNumber(p.reposts) ? formatInt(p.reposts) : "—"));
       metrics.appendChild(makeMetricItem("回复", isKnownNumber(p.replies) ? formatInt(p.replies) : "—"));
@@ -2144,6 +2298,7 @@
         dom.countInput.max = String(maxN);
         dom.countRangeHint.textContent = "1 – " + maxN + " 条";
         syncCountUI(state.config.default_count || 10);
+        dom.accountConcurrency.value = String(cfg.default_account_concurrency || 2);
 
         if (state.config.default_output_root && !dom.outputRootInput.value) {
           dom.outputRootInput.value = state.config.default_output_root;
@@ -2177,6 +2332,10 @@
   }
 
   function bindEvents() {
+    $("btn-go-setup").addEventListener("click", function () {
+      $("setup-heading").scrollIntoView({ block: "start" });
+      dom.profilesInput.focus({ preventScroll: true });
+    });
     dom.btnGlobalAlertClose.addEventListener("click", hideGlobalAlert);
 
     // 点击顶栏活动状态胶囊可返回进行中的批次
@@ -2393,6 +2552,7 @@
     dom.countRangeHint = $("count-range-hint");
     dom.countInput = $("count-input");
     dom.captureMode = $("capture-mode-select");
+    dom.accountConcurrency = $("account-concurrency");
     dom.captionN = $("caption-n");
     dom.outputRootInput = $("output-root-input");
     dom.btnChooseFolder = $("btn-choose-folder");

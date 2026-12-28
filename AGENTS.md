@@ -5,10 +5,12 @@ Read README.md, then docs/MACOS-SETUP.md for a Mac deployment. Use a project-loc
 ## Core behavior
 
 - Default: latest 10 original top-level posts. Exclude reposts, quoted reposts and replies; sort pinned posts by their real timestamps.
-- New jobs default to `average` mode: essential identity/views only, no text/interactions/raw HTML or advanced analytics. `full` retains the complete workflow. Retries retain the originating mode; old jobs without a mode are full.
+- New jobs default to `average` mode with identity, views and follower snapshots. Skip text, interactions, raw HTML and advanced analytics. `full` retains the complete workflow. Retries retain the originating mode and concurrency. Old jobs without a mode are full.
 - Average mode may reuse separately retained, complete native X profile objects. Require the `x_profile_native` proof and completeness flag, preserve `source=x_profile`, and fall back to detail requests for missing fields. Never reuse mirror view counts or relabel profile data as `x_original`.
 - A formal average requires exactly N selected posts, with native identity and views verified for all N. Never substitute an older post because a selected post's view count is missing. Missing is not zero.
-- Homepage stays account + strict average. Details and descriptive analysis are expandable.
+- If native verification is incomplete, a separately labelled mirror reference may use exact counts from the same N covered candidates only. Never mix sources, fill a missing verified count, report a reference as complete or populate the official average from it.
+- Show the account, strict average and followers without expanding a row on desktop or mobile. Follower counts must match the account. Prefer X profile and author metadata, label exact mirror snapshots and keep missing counts separate from zero.
+- Default to two simultaneous accounts, adjustable from one to four. All requests within a batch share four slots. Stop dispatch on cancellation or HTTP 429.
 - Keep loopback-only binding, per-launch token validation and safe text rendering. Never print tokens or ask for X login credentials.
 
 ## Setup and boundaries

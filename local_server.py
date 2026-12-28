@@ -92,6 +92,7 @@ class Dashboard:
                     if url.path == "/api/config":
                         self.send(200, {"version": APP_VERSION, "default_count": 10, "max_count": 200,
                                         "default_capture_mode": "average",
+                                        "default_account_concurrency": 2, "max_account_concurrency": 4,
                                         "default_output_root": str(default_output_root()),
                                         "active_job_id": dashboard.manager.active_id()})
                     elif url.path == "/api/jobs":
@@ -137,7 +138,8 @@ class Dashboard:
                             else:
                                 self.send(200, {"job": dashboard.manager.start(data.get("profiles", ""),
                                           data.get("count", 10), data.get("output_root") or None,
-                                          capture_mode=data.get("capture_mode", "average"))})
+                                          capture_mode=data.get("capture_mode", "average"),
+                                          account_concurrency=data.get("account_concurrency", 2))})
                     elif path == "/api/open-folder":
                         job = dashboard.manager.snapshot(data.get("job_id"))
                         open_folder(job["output_dir"])

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import datetime as dt
 import math
 import json
@@ -21,8 +22,8 @@ import certifi
 
 from analytics import analyze, analyze_average, is_native_verified, is_original, valid_count
 from x_traffic import (ALLOWED_HOSTS, BEIJING, MAX_BYTES, MIRRORS, CollectorError, SafeRedirect,
-                       make_summary, mirror_has_entries, normalize_profile, now, parse_mirror_timeline,
-                       parse_native_post, parse_native_timeline, save_result)
+                       make_summary, normalize_profile, now, parse_mirror_page, parse_native_detail,
+                       parse_native_profile, save_result)
 
 import urllib.error
 
@@ -39,6 +40,36 @@ class FetchError(CollectorError):
         self.status = status
         self.retryable = retryable
         self.details = details or {}
+
+
+class RequestGate:
+    """One batch shares four network slots across profiles, timelines, details and retries."""
+    def __init__(self):
+        self._slots = threading.BoundedSemaphore(4)
+        self.limited = threading.Event()
+
+    def limit(self):
+        self.limited.set()
+
+    @contextlib.contextmanager
+    def slot(self, cancel):
+        def check():
+            if cancel.is_set():
+                raise CollectorError("已取消。")
+            if self.limited.is_set():
+                raise FetchError("已因站点限流停止后续请求。", 429)
+
+        while not self._slots.acquire(timeout=0.1):
+            check()
+        try:
+            check()
+            yield
+        except FetchError as exc:
+            if exc.status == 429:
+                self.limit()  # Stop waiters before returning this slot.
+            raise
+        finally:
+            self._slots.release()
 
 
 def validate_capture_mode(value):
@@ -154,7 +185,7 @@ def fetch_html(url: str) -> str:
 
 def collect_originals(profile: str, count: int = 10, output_root: Path | None = None,
                       progress=lambda message: None, cancel: threading.Event | None = None,
-                      event=lambda value: None, capture_mode="average") -> dict:
+                      event=lambda value: None, capture_mode="average", request_gate=None) -> dict:
     capture_mode = validate_capture_mode(capture_mode)
     minimal = capture_mode == "average"
     began = time.perf_counter()
@@ -162,6 +193,7 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
     if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 200:
         raise CollectorError("每个账号的N应为1–200之间的整数。")
     cancel = cancel or threading.Event()
+    gate = request_gate or RequestGate()
     directory = (output_root or default_output_root()) / (
         username + "_" + dt.datetime.now(BEIJING).strftime("%Y%m%d_%H%M%S_%f"))
     evidence = directory / "evidence"
@@ -170,6 +202,7 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
         evidence.mkdir()
     started = now()
     candidates, checked, profile_posts = {}, {}, {}
+    mirror_counts = {}
     warnings, sources = [], []
     max_pages = min(80, max(12, math.ceil(count / 4) + 8))
     max_requests = min(1200, max(40, count * 4 + 20))
@@ -181,7 +214,7 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
     coverage = False
     timeline_exhausted = False
     timeline_seen = False
-    rate_limited = False
+    followers = {}
     frontier = None
     stopped_reason = ""
 
@@ -189,29 +222,29 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
         progress(message)
         event({"phase": phase, "current": current, "total": count, "message": message})
 
+    def record_followers(value, source):
+        if valid_count(value):
+            with lock:
+                followers.setdefault(source, (value, now()))
+
     def fetch(url, filename):
-        nonlocal requests_used, rate_limited
+        nonlocal requests_used
         attempts = 3 if filename.startswith("post_") else 2
         for attempt in range(1, attempts + 1):
-            if cancel.is_set():
-                raise CollectorError("已取消。")
-            with lock:
-                if rate_limited:
-                    raise FetchError("已因站点限流停止后续请求。", 429)
-                if requests_used >= max_requests:
-                    raise CollectorError("已达到本次请求预算。")
-                requests_used += 1
-                resource_attempts[filename] = attempt
             try:
-                html = fetch_html(url)
+                with gate.slot(cancel):
+                    with lock:
+                        if requests_used >= max_requests:
+                            raise CollectorError("已达到本次请求预算。")
+                        requests_used += 1
+                        resource_attempts[filename] = attempt
+                    html = fetch_html(url)
             except FetchError as exc:
                 details = dict(exc.details, attempt=attempt, resource=filename, http_status=exc.status)
                 exc.details = details
                 with lock:
                     request_diagnostics.append(details)
-                    if exc.status == 429:
-                        rate_limited = True
-                if not exc.retryable or attempt == attempts or cancel.is_set() or rate_limited:
+                if not exc.retryable or attempt == attempts or cancel.is_set() or gate.limited.is_set():
                     raise
                 with lock:
                     current = verified_progress
@@ -240,7 +273,8 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
         try:
             filename = "post_" + post["post_id"] + ".html"
             html = fetch(post["url"], filename)
-            native = parse_native_post(html, username, post["post_id"], minimal=minimal)
+            native, author_followers = parse_native_detail(html, username, post["post_id"], minimal=minimal)
+            record_followers(author_followers, "x_post")
             native["pinned"] = bool(post.get("pinned"))
             if not minimal:
                 result["discovery_snapshot"] = {key: post.get(key) for key in ("views", "likes", "reposts", "replies")}
@@ -272,13 +306,13 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
         nonlocal verified_progress
         # Native identity may reveal a quote/reply omitted by a mirror. Replace only excluded
         # identities, never replace a qualifying post merely because its view count is missing.
-        while not cancel.is_set() and not rate_limited:
+        while not cancel.is_set() and not gate.limited.is_set():
             selection = available(exhausted)[:count]
             todo = [p for p in selection if p["post_id"] not in checked]
             if not todo:
                 return selection
             for offset in range(0, len(todo), 4):
-                if cancel.is_set() or rate_limited:
+                if cancel.is_set() or gate.limited.is_set():
                     break
                 chunk = todo[offset:offset + 4]
                 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
@@ -292,13 +326,14 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
 
     emit("discover", 0, f"正在读取 @{username} 的公开主页…")
     for host in ("x.com", "twitter.com"):
-        if cancel.is_set() or rate_limited:
+        if cancel.is_set() or gate.limited.is_set():
             break
         try:
             filename = f"profile_{host}.html"
             url = f"https://{host}/{username}"
             html = fetch(url, filename)
-            posts = parse_native_timeline(html, username, minimal=minimal)
+            posts, profile_followers = parse_native_profile(html, username, minimal=minimal)
+            record_followers(profile_followers, "x_profile")
             if not posts:
                 raise CollectorError("X主页没有返回公开时间线。")
             sources.append({"url": url, "fetched_at": now(), "evidence": None if minimal else "evidence/" + filename})
@@ -317,7 +352,7 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
         next_url = mirror + "/" + username
         visited = set()
         for page_number in range(1, max_pages + 1):
-            if cancel.is_set() or rate_limited:
+            if cancel.is_set() or gate.limited.is_set():
                 break
             if next_url in visited:
                 stopped_reason = "分页地址重复，停止继续请求。"
@@ -327,14 +362,17 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
             try:
                 filename = f"timeline_{page_number}.html"
                 html = fetch(next_url, filename)
-                posts, next_href = parse_mirror_timeline(html, username, minimal=minimal)
-                if not posts and not mirror_has_entries(html):
+                posts, next_href, mirror_followers, has_entries = parse_mirror_page(html, username, minimal=minimal)
+                record_followers(mirror_followers, "mirror")
+                if not posts and not has_entries:
                     raise CollectorError("公开镜像未返回可解析的账号帖子。")
                 validated_next = pagination_url(mirror, username, next_href, current_url=next_url) if next_href else None
                 timeline_seen = True
                 sources.append({"url": next_url, "fetched_at": now(), "evidence": None if minimal else "evidence/" + filename})
                 for post in posts:
                     post.update(source="mirror", fetched_at=now())
+                    if is_original(post) and valid_count(post.get("mirror_views")):
+                        mirror_counts.setdefault(post["post_id"], post["mirror_views"])
                     if not minimal:
                         post["evidence"] = "evidence/" + filename
                     prior = candidates.get(post["post_id"])
@@ -351,7 +389,7 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
                 exhausted = not next_href
                 timeline_exhausted = exhausted
                 selection = verify_selection(exhausted)
-                if cancel.is_set() or rate_limited:
+                if cancel.is_set() or gate.limited.is_set():
                     break
                 if len(selection) == count and (exhausted or frontier is not None and int(selection[-1]["post_id"]) >= frontier):
                     coverage = True
@@ -375,19 +413,36 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
         warnings.append("公开分页时间线不可用，无法确认最近原创帖覆盖范围。")
     else:
         selection = available(exhausted=timeline_exhausted)[:count]
+    rate_limited = gate.limited.is_set()
     if rate_limited:
         warnings.append("站点限流，已停止本账号后续请求。")
     if stopped_reason:
         warnings.append(stopped_reason)
-    if not selection and not candidates and not cancel.is_set():
+    if not selection and not candidates and not followers and not cancel.is_set():
         if rate_limited:
             raise FetchError("站点限流，未取得账号数据，已停止后续请求。", 429)
         raise CollectorError("没有取得可用帖子。公开站点可能不可用、账号受保护或要求登录。")
     if any(not is_native_verified(p) for p in selection):
         warnings.append("部分帖子未通过原帖核实，正式平均浏览量留空。")
+    follower_source = next((key for key in ("x_profile", "x_post", "mirror") if key in followers), None)
+    follower_count, follower_time = followers.get(follower_source, (None, None))
+    if follower_source is None:
+        warnings.append("未取得该账号的准确粉丝数，粉丝数留空。")
+    elif follower_source == "mirror":
+        warnings.append("粉丝数来自公开镜像，可能有缓存。")
     warnings.append("公开时间线可能缓存；浏览量是展示次数，非去重人数。")
     analyzer = analyze_average if minimal else analyze
     analysis = analyzer(selection, count, coverage_complete=coverage and not cancel.is_set())
+    # A reference is always a single-source snapshot of the same selected IDs.
+    # It cannot complete a job, fill a missing native metric or change the sample.
+    reference = None
+    if not analysis["complete"] and coverage and not cancel.is_set() and not rate_limited and len(selection) == count:
+        if all(p["post_id"] in mirror_counts and (not is_native_verified(p) or valid_count(p.get("views")))
+               for p in selection):
+            for post in selection:
+                post["mirror_views"] = mirror_counts[post["post_id"]]
+            reference = sum(p["mirror_views"] for p in selection) / count
+            warnings.append(f"镜像参考均值仅依据同一组 {count} 条候选帖的镜像浏览量，未经 X 完整核实。")
     status = "cancelled" if cancel.is_set() else "completed" if analysis["complete"] else "partial"
     result = {
         "schema_version": 2, "username": username, "profile_url": f"https://x.com/{username}",
@@ -395,6 +450,8 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
         "requested_count": count, "scope": f"最近{count}条原创主帖，排除转发、引用转发和回复",
         "started_at": started, "finished_at": now(), "timezone": "Asia/Shanghai",
         "status": status, "complete": analysis["complete"], "average_views": analysis["average_views"],
+        "reference_average_views": reference,
+        "followers_count": follower_count, "followers_source": follower_source, "followers_fetched_at": follower_time,
         "analysis": analysis, "summary": analysis if minimal else make_summary(selection), "posts": selection,
         "timeline_sources": sources, "warnings": list(dict.fromkeys(warnings)),
         "requests_used": requests_used, "rate_limited": rate_limited,
@@ -408,5 +465,6 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
         (directory / "average.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     else:
         save_result(result, directory)
-    emit("done", len(selection), f"{len(selection)}/{count} 条原创帖；" + ("均值已核实。" if result["complete"] else "结果不完整，均值留空。"))
+    note = "均值已核实。" if result["complete"] else "仅有镜像参考，未经 X 完整核实。" if reference is not None else "结果不完整，均值留空。"
+    emit("done", len(selection), f"{len(selection)}/{count} 条候选帖，" + note)
     return result

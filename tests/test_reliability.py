@@ -294,7 +294,7 @@ class BatchReliabilityTests(unittest.TestCase):
     def test_first_rate_limit_propagates_from_collector_to_batch(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(collector, "fetch_html", side_effect=FetchError("HTTP429", 429)) as fetch:
             manager = JobManager(Path(directory) / "state", collector.collect_originals)
-            job = manager.start("ExampleUser\nOtherAccount", 10, Path(directory) / "results")
+            job = manager.start("ExampleUser\nOtherAccount", 10, Path(directory) / "results", account_concurrency=1)
             result = manager.wait(job["id"], 5)
             self.assertEqual(fetch.call_count, 1)
             self.assertEqual(result["stop_reason"], "rate_limited")
@@ -306,7 +306,8 @@ class BatchReliabilityTests(unittest.TestCase):
             raise FetchError("HTTP429", 429)
         with tempfile.TemporaryDirectory() as directory:
             manager = JobManager(Path(directory) / "state", limited)
-            job = manager.start("FirstAccount\nSecondAccount\nThirdAccount", 10, Path(directory) / "results", capture_mode="full")
+            job = manager.start("FirstAccount\nSecondAccount\nThirdAccount", 10, Path(directory) / "results",
+                                capture_mode="full", account_concurrency=1)
             result = manager.wait(job["id"], 5)
             self.assertEqual(len(called), 1)
             self.assertEqual(result["stop_reason"], "rate_limited")
