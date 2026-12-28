@@ -8,7 +8,8 @@ Python本地程序 + 原生网页界面，仅监听127.0.0.1，不读取X登录�
 
 ## MacBook + Codex 快速开始
 
-请在Mac本机的Codex中选择一个可写的本地项目目录，复制[部署提示词](docs/CODEX-MAC-PROMPT.md)正文，让Codex完成环境检查、项目.venv安装、测试、必要调试和打开浏览器。
+- **已安装但突然用不了**　在 Mac 的 Codex 中打开原项目文件夹，复制[更新与排障提示词](docs/CODEX-MAC-UPDATE.md)全文。它会引导 Codex 保留旧数据、检查旧服务、更新代码并验证抓取结果。
+- **首次安装**　在 Mac 的 Codex 中选择一个可写目录，复制[首次部署提示词](docs/CODEX-MAC-PROMPT.md)全文，完成环境检查、安装、测试和启动。
 
 详细操作：[macOS部署说明](docs/MACOS-SETUP.md)。
 

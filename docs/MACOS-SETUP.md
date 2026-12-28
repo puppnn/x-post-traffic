@@ -44,4 +44,4 @@ scripts/launch.py会为本次应用启动独立会话并记录准确PID/启动�
 
 ## 给Codex的提示词
 
-使用同目录CODEX-MAC-PROMPT.md。把该文件正文完整复制到接收方Mac的本地Codex聊天中即可，先选择一个可写的本地项目目录。本仓库已公开。
+已安装的工具突然无法使用时，在 Codex 中打开原项目文件夹，复制[更新与排障提示词](CODEX-MAC-UPDATE.md)全文。首次安装请使用[部署提示词](CODEX-MAC-PROMPT.md)。
