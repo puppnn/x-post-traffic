@@ -321,6 +321,26 @@ a:hover {
   font-weight: 400;
 }
 
+.browser-check.field-label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: fit-content;
+  margin-top: 10px;
+  cursor: pointer;
+}
+
+.browser-check input {
+  margin: 0;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--brand);
+}
+
+#browser-fallback-hint.is-unavailable {
+  color: var(--warning);
+}
+
 /* 卡片通用样式 */
 .card {
   background: var(--bg-surface);

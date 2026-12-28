@@ -13,6 +13,7 @@ from pathlib import Path
 
 from batch import ACTIVE, JobManager, parse_profiles, render_exports
 from collector import default_output_root
+from official_browser import browser_available
 from platform_support import choose_folder, open_folder
 from version import APP_VERSION
 from x_traffic import CollectorError
@@ -93,6 +94,7 @@ class Dashboard:
                         self.send(200, {"version": APP_VERSION, "default_count": 10, "max_count": 200,
                                         "default_capture_mode": "average",
                                         "default_account_concurrency": 2, "max_account_concurrency": 4,
+                                        "default_browser_fallback": True, "browser_available": browser_available(),
                                         "default_output_root": str(default_output_root()),
                                         "active_job_id": dashboard.manager.active_id()})
                     elif url.path == "/api/jobs":
@@ -139,7 +141,8 @@ class Dashboard:
                                 self.send(200, {"job": dashboard.manager.start(data.get("profiles", ""),
                                           data.get("count", 10), data.get("output_root") or None,
                                           capture_mode=data.get("capture_mode", "average"),
-                                          account_concurrency=data.get("account_concurrency", 2))})
+                                          account_concurrency=data.get("account_concurrency", 2),
+                                          browser_fallback=data.get("browser_fallback", True))})
                     elif path == "/api/open-folder":
                         job = dashboard.manager.snapshot(data.get("job_id"))
                         open_folder(job["output_dir"])
@@ -168,7 +171,8 @@ class Dashboard:
                                 if dashboard.shutting_down.is_set() or dashboard.manager.active_id():
                                     self.send(409, {"error": "工具正在退出或已有活动批次。"})
                                 else:
-                                    self.send(200, {"job": dashboard.manager.retry(match[1])})
+                                    self.send(200, {"job": dashboard.manager.retry(match[1],
+                                              browser_fallback=data.get("browser_fallback"))})
                 except (CollectorError, ValueError, TypeError, OSError) as exc:
                     self.send(400, {"error": str(exc)})
 

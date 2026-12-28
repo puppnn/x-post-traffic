@@ -16,8 +16,12 @@ def valid_count(value) -> bool:
 def is_native_verified(post: dict) -> bool:
     source = post.get("source")
     verified_source = source == "x_original" or (
-        source == "x_profile" and post.get("verification_method") == "x_profile_native" and
-        post.get("native_profile_complete") is True)
+        post.get("native_profile_complete") is True and (source, post.get("verification_method")) in (
+            ("x_profile", "x_profile_native"),
+            ("x_browser_profile", "browser_profile_native"),
+            ("x_browser_detail", "browser_detail_native"),
+        )
+    )
     return verified_source and post.get("classification_verified") is True and is_original(post)
 
 

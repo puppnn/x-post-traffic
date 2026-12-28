@@ -242,8 +242,10 @@ class JobManager:
         return errors
 
     def start(self, profiles: str, count: int = 10, output_root: str | Path | None = None, retry_of=None,
-              capture_mode="average", account_concurrency=2):
+              capture_mode="average", account_concurrency=2, browser_fallback=True):
         capture_mode = validate_capture_mode(capture_mode)
+        if type(browser_fallback) is not bool:
+            raise CollectorError("浏览器核实开关必须为布尔值。")
         if type(account_concurrency) is not int or not 1 <= account_concurrency <= 4:
             raise CollectorError("账号并发数应为 1–4 之间的整数。")
         if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 200:
@@ -262,6 +264,7 @@ class JobManager:
             directory.mkdir(parents=True, exist_ok=False)
             job = {"id": job_id, "status": "queued", "count": count, "created_at": now(),
                    "capture_mode": capture_mode, "account_concurrency": account_concurrency,
+                   "browser_fallback": browser_fallback,
                    "running_usernames": [],
                    "finished_at": None, "output_dir": str(directory.resolve()),
                    "total_accounts": len(parsed["valid"]), "completed_accounts": 0,
@@ -329,6 +332,7 @@ class JobManager:
         job = self.jobs[job_id]
         cancel = self.cancel_events[job_id]
         gate = RequestGate()
+        gate.browser_fallback = job["browser_fallback"]
         try:
             with self.lock:
                 job["status"] = "running"
@@ -338,7 +342,7 @@ class JobManager:
             slots = job["account_concurrency"]
             remaining = iter(job["accounts"])
             pending = set()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=slots, thread_name_prefix="xtraffic-account") as pool:
+            with gate, concurrent.futures.ThreadPoolExecutor(max_workers=slots, thread_name_prefix="xtraffic-account") as pool:
                 try:
                     while True:
                         while len(pending) < slots and not cancel.is_set() and not gate.limited.is_set():
@@ -415,7 +419,7 @@ class JobManager:
             self.jobs[job_id]["message"] = "正在取消，在途请求结束后保存结果…"
             return self.snapshot(job_id)
 
-    def retry(self, job_id):
+    def retry(self, job_id, *, browser_fallback=None):
         previous = self.snapshot(job_id)
         profiles = []
         for account in previous["accounts"]:
@@ -427,7 +431,8 @@ class JobManager:
             raise CollectorError("该批次没有需要重试的账号。")
         return self.start("\n".join(profiles), previous["count"], Path(previous["output_dir"]).parent,
                           retry_of=job_id, capture_mode=previous.get("capture_mode", "full"),
-                          account_concurrency=previous.get("account_concurrency", 1))
+                          account_concurrency=previous.get("account_concurrency", 1),
+                          browser_fallback=previous.get("browser_fallback", True) if browser_fallback is None else browser_fallback)
 
     def wait(self, job_id, timeout=None):
         thread = self.threads.get(job_id)

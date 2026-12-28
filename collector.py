@@ -21,6 +21,7 @@ from pathlib import Path
 import certifi
 
 from analytics import analyze, analyze_average, is_native_verified, is_original, valid_count
+from official_browser import OfficialBrowser, BrowserReadError, client_shell
 from x_traffic import (ALLOWED_HOSTS, BEIJING, MAX_BYTES, MIRRORS, CollectorError, SafeRedirect,
                        make_summary, normalize_profile, now, parse_mirror_page, parse_native_detail,
                        parse_native_profile, save_result)
@@ -47,6 +48,14 @@ class RequestGate:
     def __init__(self):
         self._slots = threading.BoundedSemaphore(4)
         self.limited = threading.Event()
+        self.browser_fallback = True
+        self.browser = OfficialBrowser()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.browser.close()
 
     def limit(self):
         self.limited.set()
@@ -185,7 +194,15 @@ def fetch_html(url: str) -> str:
 
 def collect_originals(profile: str, count: int = 10, output_root: Path | None = None,
                       progress=lambda message: None, cancel: threading.Event | None = None,
-                      event=lambda value: None, capture_mode="average", request_gate=None) -> dict:
+                      event=lambda value: None, capture_mode="average", request_gate=None,
+                      browser_fallback=True) -> dict:
+    # The batch owns its shared browser. A caller collecting one account owns its own.
+    with (contextlib.nullcontext(request_gate) if request_gate is not None else RequestGate()) as gate:
+        return _collect(profile, count, output_root, progress, cancel, event, capture_mode, gate,
+                        browser_fallback and gate.browser_fallback)
+
+
+def _collect(profile, count, output_root, progress, cancel, event, capture_mode, gate, browser_fallback):
     capture_mode = validate_capture_mode(capture_mode)
     minimal = capture_mode == "average"
     began = time.perf_counter()
@@ -193,7 +210,6 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
     if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 200:
         raise CollectorError("每个账号的N应为1–200之间的整数。")
     cancel = cancel or threading.Event()
-    gate = request_gate or RequestGate()
     directory = (output_root or default_output_root()) / (
         username + "_" + dt.datetime.now(BEIJING).strftime("%Y%m%d_%H%M%S_%f"))
     evidence = directory / "evidence"
@@ -217,6 +233,8 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
     followers = {}
     frontier = None
     stopped_reason = ""
+    dynamic_profile = False
+    browser_pages = 0
 
     def emit(phase, current, message):
         progress(message)
@@ -226,6 +244,30 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
         if valid_count(value):
             with lock:
                 followers.setdefault(source, (value, now()))
+
+    def render(post_id=None):
+        nonlocal requests_used, browser_pages
+        resource = f"post_{post_id}.html" if post_id else "profile_x.com.html"
+        with gate.slot(cancel):
+            with lock:
+                if requests_used >= max_requests:
+                    raise CollectorError("已达到本次请求预算。")
+                requests_used += 1
+                browser_pages += 1
+                resource_attempts[resource] = resource_attempts.get(resource, 0) + 1
+                current = verified_progress
+            emit("verify" if post_id else "discover", current, "正在通过临时浏览器核实 X 原帖…" if post_id
+                 else "正在打开临时浏览器，读取 X 公开主页…")
+            try:
+                return gate.browser.read(username, post_id, minimal=minimal, cancel=cancel, on_limit=gate.limit,
+                                         limited=gate.limited)
+            except BrowserReadError as exc:
+                if exc.status == 429:
+                    gate.limit()
+                with lock:
+                    request_diagnostics.append({"category": "x_browser", "resource": resource,
+                                                "http_status": exc.status, "reason": str(exc)})
+                raise
 
     def fetch(url, filename):
         nonlocal requests_used
@@ -267,19 +309,31 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
             # Reuse only the separately retained native object, never a mirror row that
             # inherited its flags but may carry an older/different mirror view count.
             result = dict(cached)
-            result.update(verification_method="x_profile_native", verification_error=None,
+            method = "browser_profile_native" if cached["source"] == "x_browser_profile" else "x_profile_native"
+            result.update(verification_method=method, verification_error=None,
                           verification_url=f"https://x.com/{username}", verification_attempts=0)
             return result
         try:
             filename = "post_" + post["post_id"] + ".html"
-            html = fetch(post["url"], filename)
-            native, author_followers = parse_native_detail(html, username, post["post_id"], minimal=minimal)
-            record_followers(author_followers, "x_post")
+            use_browser = dynamic_profile
+            if not use_browser:
+                html = fetch(post["url"], filename)
+                use_browser = browser_fallback and client_shell(html)
+            if use_browser:
+                native, author_followers = render(post["post_id"])
+                source, method = "x_browser_detail", "browser_detail_native"
+                if not minimal:
+                    filename = "browser_post_" + post["post_id"] + ".json"
+                    (evidence / filename).write_text(json.dumps(native, ensure_ascii=False), encoding="utf-8")
+            else:
+                native, author_followers = parse_native_detail(html, username, post["post_id"], minimal=minimal)
+                source, method = "x_original", "x_post_detail"
+            record_followers(author_followers, source if use_browser else "x_post")
             native["pinned"] = bool(post.get("pinned"))
             if not minimal:
                 result["discovery_snapshot"] = {key: post.get(key) for key in ("views", "likes", "reposts", "replies")}
             result.update(native)
-            result.update(source="x_original", fetched_at=now(), verification_method="x_post_detail",
+            result.update(source=source, fetched_at=now(), verification_method=method,
                           verification_error=None)
             if not minimal:
                 result["evidence"] = "evidence/" + filename
@@ -334,11 +388,23 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
             html = fetch(url, filename)
             posts, profile_followers = parse_native_profile(html, username, minimal=minimal)
             record_followers(profile_followers, "x_profile")
+            profile_source = "x_profile"
+            if not posts and browser_fallback and client_shell(html):
+                dynamic_profile = True
+                posts, profile_followers = render()
+                profile_source = "x_browser_profile"
+                record_followers(profile_followers, profile_source)
+                url = f"https://x.com/{username}"
+                if not minimal:
+                    filename = "browser_profile.json"
+                    (evidence / filename).write_text(json.dumps({"posts": posts, "followers_count": profile_followers},
+                                                                 ensure_ascii=False), encoding="utf-8")
             if not posts:
                 raise CollectorError("X主页没有返回公开时间线。")
-            sources.append({"url": url, "fetched_at": now(), "evidence": None if minimal else "evidence/" + filename})
+            sources.append({"url": url, "fetched_at": now(), "source": profile_source,
+                            "evidence": None if minimal else "evidence/" + filename})
             for post in posts:
-                post.update(source="x_profile", fetched_at=now())
+                post.update(source=profile_source, fetched_at=now())
                 if not minimal:
                     post["evidence"] = "evidence/" + filename
                 profile_posts[post["post_id"]] = dict(post)
@@ -346,6 +412,8 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
             break
         except CollectorError as exc:
             warnings.append(str(exc))
+            if dynamic_profile or getattr(exc, "status", None) in (401, 403, 429, 451):
+                break
 
     selection = []
     for mirror in MIRRORS:
@@ -424,7 +492,8 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
         raise CollectorError("没有取得可用帖子。公开站点可能不可用、账号受保护或要求登录。")
     if any(not is_native_verified(p) for p in selection):
         warnings.append("部分帖子未通过原帖核实，正式平均浏览量留空。")
-    follower_source = next((key for key in ("x_profile", "x_post", "mirror") if key in followers), None)
+    follower_source = next((key for key in ("x_browser_profile", "x_profile", "x_browser_detail", "x_post", "mirror")
+                            if key in followers), None)
     follower_count, follower_time = followers.get(follower_source, (None, None))
     if follower_source is None:
         warnings.append("未取得该账号的准确粉丝数，粉丝数留空。")
@@ -454,10 +523,12 @@ def collect_originals(profile: str, count: int = 10, output_root: Path | None = 
         "followers_count": follower_count, "followers_source": follower_source, "followers_fetched_at": follower_time,
         "analysis": analysis, "summary": analysis if minimal else make_summary(selection), "posts": selection,
         "timeline_sources": sources, "warnings": list(dict.fromkeys(warnings)),
-        "requests_used": requests_used, "rate_limited": rate_limited,
+        "requests_used": requests_used, "rate_limited": rate_limited, "browser_pages": browser_pages,
+        "browser_fallback": browser_fallback,
         "request_diagnostics": request_diagnostics,
         "coverage_complete": coverage, "timeline_exhausted": timeline_exhausted,
-        "profile_native_reused": sum(p.get("verification_method") == "x_profile_native" for p in selection),
+        "profile_native_reused": sum(p.get("verification_method") in ("x_profile_native", "browser_profile_native")
+                                     for p in selection),
         "output_dir": str(directory.resolve()),
     }
     result["elapsed_seconds"] = time.perf_counter() - began

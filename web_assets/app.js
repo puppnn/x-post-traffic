@@ -197,6 +197,7 @@
   function phaseLabel(phase) {
     switch (phase) {
       case "discover": return "发现原创帖";
+      case "browser": return "浏览器核实";
       case "verify": return "核实原帖";
       case "done": return "处理结束";
       default: return phase || "";
@@ -211,6 +212,10 @@
         return { label: "镜像快照", cls: "badge-neutral" };
       case "x_profile":
         return { label: "主页快照", cls: "badge-neutral" };
+      case "x_browser_profile":
+        return { label: "浏览器 · X 主页", cls: "badge-neutral" };
+      case "x_browser_detail":
+        return { label: "浏览器 · X 原帖", cls: "badge-neutral" };
       default:
         return { label: source || "未知来源", cls: "badge-neutral" };
     }
@@ -247,8 +252,22 @@
 
   function isNativePost(post) {
     if (post.classification_verified !== true || post.is_quote || post.is_repost || post.is_reply) return false;
-    return post.source === "x_original" || (post.source === "x_profile" &&
-      post.verification_method === "x_profile_native" && post.native_profile_complete === true);
+    if (post.source === "x_original") return true;
+    if (post.native_profile_complete !== true) return false;
+    return (post.source === "x_profile" && post.verification_method === "x_profile_native") ||
+      (post.source === "x_browser_profile" && post.verification_method === "browser_profile_native") ||
+      (post.source === "x_browser_detail" && post.verification_method === "browser_detail_native");
+  }
+
+  function followerSourceLabel(source) {
+    switch (source) {
+      case "x_profile": return "X 主页";
+      case "x_post": return "X 原帖作者资料";
+      case "x_browser_profile": return "浏览器 · X 主页";
+      case "x_browser_detail": return "浏览器 · X 原帖作者资料";
+      case "mirror": return "镜像快照";
+      default: return "";
+    }
   }
 
   function hasMirrorCount(post) {
@@ -741,6 +760,7 @@
         count: count,
         capture_mode: dom.captureMode.value,
         account_concurrency: Number(dom.accountConcurrency.value),
+        browser_fallback: dom.browserFallback.checked,
         output_root: outputRoot
       }
     })
@@ -874,9 +894,8 @@
     state.selectedJob = job;
     state.lastRenderedJobFingerprint = "";
     renderAll();
-    if (window.matchMedia("(max-width: 920px)").matches) {
-      window.scrollTo(0, 0);
-    }
+    // Opening a batch after an expanded account can otherwise leave the first rows above the viewport.
+    window.scrollTo(0, 0);
   }
 
   function refreshHistoryList() {
@@ -940,7 +959,7 @@
     dom.btnQueueRetry.disabled = true;
     apiRequest("/api/jobs/" + encodeURIComponent(jobId) + "/retry", {
       method: "POST",
-      body: {}
+      body: { browser_fallback: dom.browserFallback.checked }
     })
       .then(function (data) {
         var newJob = data.job;
@@ -1491,8 +1510,7 @@
       if (followers !== null) {
         var source = acc.result.followers_source;
         if (source === "mirror") tdFollowers.appendChild(el("span", "followers-source", "镜像"));
-        if (source === "x_profile") followersValue.title = "来自 X 主页";
-        if (source === "x_post") followersValue.title = "来自 X 原帖作者资料";
+        if (followerSourceLabel(source)) followersValue.title = "来自 " + followerSourceLabel(source);
       }
       tr.appendChild(tdFollowers);
 
@@ -1671,6 +1689,9 @@
     if (result && result.started_at) {
       metaList.appendChild(el("span", "", "抓取时间：" + formatIsoDateTime(result.finished_at || result.started_at)));
     }
+    if (result && getFollowers(result) !== null && followerSourceLabel(result.followers_source)) {
+      metaList.appendChild(el("span", "", "粉丝数来源 · " + followerSourceLabel(result.followers_source)));
+    }
     if (result && result.output_dir) {
       metaList.appendChild(el("span", "mono-path", result.output_dir));
     }
@@ -1729,8 +1750,12 @@
     }
 
     if ((result.capture_mode || job.capture_mode || "full") === "average") {
-      panel.appendChild(el("div", "callout callout-info", "轻量模式未保存正文、互动或原始网页。已复用 " +
-        (result.profile_native_reused || 0) + " 条 X 主页原生数据。镜像浏览量不计入正式均值。"));
+      var browserVerified = allPosts.filter(function (post) {
+        return (post.source === "x_browser_profile" || post.source === "x_browser_detail") && isNativePost(post);
+      }).length;
+      panel.appendChild(el("div", "callout callout-info", "轻量模式未保存正文、互动或原始网页。" +
+        (browserVerified ? "浏览器已核实 " + browserVerified + " 条原创帖。" : "") +
+        "镜像浏览量不计入正式均值。"));
       var table = el("table", "summary-table average-post-table");
       var head = el("thead");
       var hr = el("tr");
@@ -1753,7 +1778,7 @@
         row.appendChild(el("td", "num", formatInt(includeMirror && !isNativePost(post) ? null : post.views)));
         var source = "未核实";
         if (isNativePost(post)) {
-          source = (post.source === "x_profile" ? "X 主页" : "X 原帖") +
+          source = (post.source === "x_profile" ? "X 主页" : post.source === "x_original" ? "X 原帖" : sourceMeta(post.source).label) +
             (isKnownNumber(post.views) ? " · 已核实" : " · 浏览量未知");
         } else if (hasMirrorCount(post) || (post.source === "mirror" && isKnownNumber(post.views))) {
           source = "镜像参考 · 未核实";
@@ -1880,12 +1905,14 @@
     filterBar.appendChild(srcGroup);
 
     // 来源分布统计
-    var srcCounts = { x_original: 0, mirror: 0, x_profile: 0, other: 0 };
-    allPosts.forEach(function (p) {
-      if (srcCounts[p.source] !== undefined) srcCounts[p.source] += 1;
-      else srcCounts.other += 1;
+    var srcCounts = new Map();
+    scoped.posts.forEach(function (p) {
+      var label = sourceMeta(p.source).label;
+      srcCounts.set(label, (srcCounts.get(label) || 0) + 1);
     });
-    var srcSummaryText = "来源构成：原帖 " + srcCounts.x_original + " · 镜像 " + srcCounts.mirror + " · 主页 " + srcCounts.x_profile + (srcCounts.other ? (" · 其他 " + srcCounts.other) : "");
+    var srcSummaryText = Array.from(srcCounts, function (entry) {
+      return entry[0] + " " + entry[1] + " 条";
+    }).join(" / ") || "无符合筛选的帖子";
     filterBar.appendChild(el("span", "field-hint num", srcSummaryText));
     body.appendChild(filterBar);
 
@@ -1981,6 +2008,7 @@
       posts: scoped.posts,
       medianViews: stats.views_median,
       meanViews: (!scoped.isFiltered && isKnownNumber(strictMeanNum)) ? strictMeanNum : null,
+      isVerified: isNativePost,
       formatNumber: formatInt,
       formatShortDate: formatIsoDateTime,
       isNewPost: isNewPost,
@@ -2020,6 +2048,7 @@
       posts: scoped.posts,
       formatNumber: formatInt,
       formatPercent: formatRate,
+      isVerified: isNativePost,
       formatShortDate: formatIsoDateTime,
       isNewPost: isNewPost,
       onSelectPost: function (post) {
@@ -2299,6 +2328,8 @@
         dom.countRangeHint.textContent = "1 – " + maxN + " 条";
         syncCountUI(state.config.default_count || 10);
         dom.accountConcurrency.value = String(cfg.default_account_concurrency || 2);
+        if (!dom.browserFallback.dataset.touched) dom.browserFallback.checked = cfg.default_browser_fallback !== false;
+        updateBrowserHint();
 
         if (state.config.default_output_root && !dom.outputRootInput.value) {
           dom.outputRootInput.value = state.config.default_output_root;
@@ -2331,7 +2362,21 @@
       });
   }
 
+  function updateBrowserHint() {
+    var unavailable = dom.browserFallback.checked && state.config.browser_available === false;
+    dom.browserHint.classList.toggle("is-unavailable", unavailable);
+    dom.browserHint.textContent = unavailable
+      ? "这台电脑暂时无法启用浏览器核实。仍可抓取公开页面，详情见账号提示。"
+      : dom.browserFallback.checked
+        ? "需要时会弹出独立的临时窗口，无需登录，抓取结束后自动关闭。"
+        : "仅从静态页面核实。X 需动态加载时，可能只有镜像参考值。";
+  }
+
   function bindEvents() {
+    dom.browserFallback.addEventListener("change", function () {
+      dom.browserFallback.dataset.touched = "true";
+      updateBrowserHint();
+    });
     $("btn-go-setup").addEventListener("click", function () {
       $("setup-heading").scrollIntoView({ block: "start" });
       dom.profilesInput.focus({ preventScroll: true });
@@ -2553,6 +2598,8 @@
     dom.countInput = $("count-input");
     dom.captureMode = $("capture-mode-select");
     dom.accountConcurrency = $("account-concurrency");
+    dom.browserFallback = $("browser-fallback");
+    dom.browserHint = $("browser-fallback-hint");
     dom.captionN = $("caption-n");
     dom.outputRootInput = $("output-root-input");
     dom.btnChooseFolder = $("btn-choose-folder");

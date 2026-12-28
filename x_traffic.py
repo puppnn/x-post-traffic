@@ -13,10 +13,13 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable
 
 from bs4 import BeautifulSoup
+
+from analytics import is_native_verified
 
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 ROOT = Path(__file__).resolve().parent
@@ -153,9 +156,14 @@ def exact_counter(value) -> int | None:
     return None
 
 
+def _user_handle(user: dict):
+    return (mapping(user.get("core")).get("screen_name") or
+            mapping(user.get("legacy")).get("screen_name") or user.get("screen_name"))
+
+
 def user_followers(user: dict, username: str) -> int | None:
     legacy = mapping(user.get("legacy"))
-    handle = mapping(user.get("core")).get("screen_name") or legacy.get("screen_name") or user.get("screen_name")
+    handle = _user_handle(user)
     if not isinstance(handle, str) or handle.casefold() != username.casefold():
         return None
     for value in (mapping(user.get("relationship_counts")).get("followers"),
@@ -167,29 +175,50 @@ def user_followers(user: dict, username: str) -> int | None:
     return None
 
 
+def _tweet_author(tweet):
+    user = mapping(mapping(mapping(tweet.get("core")).get("user_results")).get("result"))
+    return user if user.get("__typename") in (None, "User") else {}
+
+
+def _native_time(details, legacy):
+    created = exact_counter(details.get("created_at_ms"))
+    try:
+        if created:
+            return dt.datetime.fromtimestamp(created / 1000, BEIJING)
+        raw = details.get("created_at") or legacy.get("created_at")
+        if isinstance(raw, str):
+            parsed = parsedate_to_datetime(raw)
+            if parsed.tzinfo is not None:
+                return parsed.astimezone(BEIJING)
+    except (TypeError, ValueError, OSError, OverflowError):
+        pass
+    return None
+
+
+def _promoted(node: dict) -> bool:
+    return (any(node.get(key) is not None for key in ("promotedMetadata", "promoted_metadata")) or
+            node.get("is_promoted") is True or
+            str(node.get("entryId") or node.get("entry_id") or "").lower().startswith("promoted"))
+
+
 def native_post(tweet: dict, username: str, *, minimal=False) -> dict | None:
     tweet = mapping(tweet)
     legacy = mapping(tweet.get("legacy"))
     details = mapping(tweet.get("details")) or legacy
-    author = mapping(mapping(mapping(tweet.get("core")).get("user_results")).get("result"))
-    author_core = mapping(author.get("core")) or mapping(author.get("legacy"))
-    handle = author_core.get("screen_name", "")
+    handle = _user_handle(_tweet_author(tweet))
     post_id = tweet.get("rest_id")
-    if not post_id or not str(post_id).isdigit() or len(str(post_id)) > 20 or not isinstance(handle, str) or handle.lower() != username.lower():
+    if (not re.fullmatch(r"[0-9]{1,20}", str(post_id)) or not isinstance(handle, str) or
+            handle.casefold() != username.casefold() or _promoted(tweet)):
         return None
     counts = mapping(tweet.get("counts")) or legacy
-    created = number(details.get("created_at_ms"), blank_as_zero=False)
-    try:
-        timestamp = (dt.datetime.fromtimestamp(created / 1000, BEIJING).isoformat(timespec="seconds")
-                     if created else snowflake_time(str(post_id)))
-    except (ValueError, OSError, OverflowError):
-        timestamp = snowflake_time(str(post_id))
+    created = _native_time(details, legacy)
+    timestamp = created.isoformat(timespec="seconds") if created else snowflake_time(str(post_id))
     reply = mapping(tweet.get("reply_to_results"))
     post = {
         "post_id": str(post_id), "username": handle,
         "url": f"https://x.com/{handle}/status/{post_id}",
         "published_at": timestamp,
-        "views": number(mapping(tweet.get("views")).get("count"), blank_as_zero=False),
+        "views": exact_counter(mapping(tweet.get("views")).get("count")),
         "is_reply": bool(details.get("in_reply_to_status_id_str") or
                          details.get("in_reply_to_status_id") or
                          legacy.get("in_reply_to_status_id_str") or legacy.get("in_reply_to_status_id") or
@@ -197,15 +226,15 @@ def native_post(tweet: dict, username: str, *, minimal=False) -> dict | None:
                          details.get("in_reply_to_screen_name") or legacy.get("in_reply_to_screen_name") or
                          reply.get("rest_id") or reply.get("result")),
         "is_repost": any(bool(data.get(key)) for data in (tweet, legacy, details) for key in (
-            "retweeted_status_result", "retweeted_status_results", "retweeted_tweet_results", "retweeted_status_id_str")),
-        "is_quote": bool(tweet.get("quoted_tweet_results") or tweet.get("quoted_status_result") or
-                         legacy.get("is_quote_status") or legacy.get("quoted_status_id_str") or
-                         details.get("quoted_status_id_str") or details.get("is_quote_status") or
-                         tweet.get("quoted_status_permalink") or legacy.get("quoted_status_permalink") or
-                         details.get("quoted_status_permalink")),
+            "retweeted_status_result", "retweeted_status_results", "retweeted_tweet_results",
+            "retweeted_status_id_str", "retweeted_status_id")),
+        "is_quote": any(bool(data.get(key)) for data in (tweet, legacy, details) for key in (
+            "quoted_tweet_results", "quoted_status_result", "quoted_status_results", "quoted_status_id_str",
+            "quoted_status_id", "is_quote_status", "quoted_status_permalink")),
         "classification_verified": bool(mapping(tweet.get("counts")) or "favorite_count" in legacy),
         "native_profile_complete": (isinstance(details.get("full_text"), str) and created is not None and
-                                    all(key in counts for key in ("favorite_count", "retweet_count", "reply_count"))),
+                                    all(exact_counter(counts.get(key)) is not None
+                                        for key in ("favorite_count", "retweet_count", "reply_count"))),
         "pinned": False,
     }
     if not minimal:
@@ -232,8 +261,7 @@ def parse_native_detail(html: str, username: str, post_id: str, *, minimal=False
                     continue  # A partial reference is not a verified metric snapshot.
                 post = native_post(node, username, minimal=minimal)
                 if post is not None:
-                    author = mapping(mapping(mapping(node.get("core")).get("user_results")).get("result"))
-                    return post, user_followers(author, username)
+                    return post, user_followers(_tweet_author(node), username)
     if "entry-client-logged-out" in html and "__INITIAL_DATA__" in html and "tweet_results" not in html:
         raise CollectorError("X 仅返回需要 JavaScript 加载的页面，未提供可核实的原帖数据。")
     raise CollectorError("原帖未返回可解析的公开数据（可能要求登录或页面结构改变）。")
@@ -241,6 +269,123 @@ def parse_native_detail(html: str, username: str, post_id: str, *, minimal=False
 
 def parse_native_timeline(html: str, username: str, *, minimal=False) -> list[dict]:
     return parse_native_profile(html, username, minimal=minimal)[0]
+
+
+def _tweet_result(container):
+    """Unwrap only the intended result and visibility layer, never embedded tweets."""
+    node = mapping(container)
+    if _promoted(node):
+        return {}
+    node = mapping(node.get("result", node))
+    if _promoted(node):
+        return {}
+    if node.get("__typename") == "TweetWithVisibilityResults":
+        node = mapping(node.get("tweet"))
+        if node and "__typename" not in node:
+            node = dict(node, __typename="Tweet")
+    return node if node.get("__typename") == "Tweet" else {}
+
+
+def parse_browser_detail(payload: dict, username: str, post_id: str, *, minimal=False) -> tuple[dict, int | None]:
+    """The conversation may contain the requested ID inside a quote or reply. Ignore it."""
+    data = mapping(mapping(payload).get("data"))
+    roots = [mapping(data[key]) for key in ("tweet_result_by_rest_id", "tweetResult", "tweet_result") if key in data]
+    # Older TweetDetail responses can lack a direct root. Accept only the exact
+    # top-level focal timeline entry, never a nested quote or conversation module.
+    if not roots:
+        instructions = mapping(data.get("threaded_conversation_with_injections_v2")).get("instructions")
+        for step in instructions if isinstance(instructions, list) else []:
+            step = mapping(step)
+            if (step.get("__typename") or step.get("type")) != "TimelineAddEntries":
+                continue
+            entries = step.get("entries")
+            for item in entries if isinstance(entries, list) else []:
+                item = mapping(item)
+                if item.get("entryId") != f"tweet-{post_id}" or _promoted(item):
+                    continue
+                content = mapping(item.get("content"))
+                inner = mapping(content.get("itemContent"))
+                if (inner.get("__typename") or inner.get("itemType")) == "TimelineTweet" and not (
+                        _promoted(content) or _promoted(inner)):
+                    roots.append(mapping(inner.get("tweet_results")))
+    for container in roots:
+        if "rest_id" in container and str(container["rest_id"]) != str(post_id):
+            continue
+        tweet = _tweet_result(container)
+        if not tweet or str(tweet.get("rest_id")) != str(post_id):
+            continue
+        post = native_post(tweet, username, minimal=minimal)
+        if post and post["classification_verified"] and post["native_profile_complete"]:
+            return post, user_followers(_tweet_author(tweet), username)
+    raise CollectorError("X 浏览器未返回与目标作者及帖子 ID 匹配的完整原帖数据。")
+
+
+def _timeline_items(value):
+    """Only walk timeline containers. Tweet payloads and recommendations are leaves."""
+    if isinstance(value, list):
+        for child in value:
+            yield from _timeline_items(child)
+    elif isinstance(value, dict) and not _promoted(value):
+        kind = value.get("__typename") or value.get("itemType")
+        if kind == "TimelineTweet":
+            yield _tweet_result(value.get("tweet_results"))
+        elif kind in (None, "TimelineEntry", "TimelineTimelineItem", "TimelineTimelineModule",
+                      "TimelineModuleItem", "TimelineTimelineModuleItem", "TimelineItem", "TimelineModule"):
+            for key in ("content", "itemContent", "item_content", "items", "item"):
+                yield from _timeline_items(value.get(key))
+
+
+def _add_instruction(posts, instruction, username, *, minimal, browser=False):
+    followers = None
+    kind = instruction.get("__typename") or instruction.get("type")
+    if kind not in ("TimelinePinEntry", "TimelineAddEntries") or _promoted(instruction):
+        return None
+    pin = kind == "TimelinePinEntry"
+    entries = [instruction.get("entry")] if pin else instruction.get("entries")
+    for tweet in _timeline_items(entries):
+        post = native_post(tweet, username, minimal=minimal)
+        if not post:
+            continue
+        if followers is None:
+            followers = user_followers(_tweet_author(tweet), username)
+        if browser and not (post["native_profile_complete"] and post["classification_verified"]):
+            continue
+        pid = post["post_id"]
+        post["pinned"] = pin or posts.get(pid, {}).get("pinned", False)
+        posts[pid] = post
+    return followers
+
+
+def _newest(posts):
+    return sorted(posts.values(), key=lambda p: int(p["post_id"]), reverse=True)
+
+
+def parse_browser_profile(payload: dict, username: str, *, minimal=False) -> tuple[list[dict], int | None]:
+    """Parse a single response from X's own profile or user lookup page."""
+    data = mapping(mapping(payload).get("data"))
+    posts = {}
+    followers = None
+    for key in ("user_result_by_screen_name", "user", "user_result", "user_results"):
+        container = mapping(data.get(key))
+        user = mapping(container.get("result", container))
+        if not user or user.get("__typename") not in (None, "User"):
+            continue
+        handle = _user_handle(user)
+        if handle is not None and (not isinstance(handle, str) or handle.casefold() != username.casefold()):
+            continue
+        if followers is None:
+            followers = user_followers(user, username)
+        # Anonymous timelines may have only a user ID. Bind every tweet to its own author.
+        for path in ("profile_user_originals_timeline", "timeline_v2", "timeline"):
+            timeline = mapping(user.get(path))
+            instructions = mapping(timeline.get("timeline", timeline)).get("instructions")
+            if not isinstance(instructions, list):
+                continue
+            for instruction in instructions:
+                count = _add_instruction(posts, mapping(instruction), username, minimal=minimal, browser=True)
+                if followers is None:
+                    followers = count
+    return _newest(posts), followers
 
 
 def parse_native_profile(html: str, username: str, *, minimal=False) -> tuple[list[dict], int | None]:
@@ -251,25 +396,9 @@ def parse_native_profile(html: str, username: str, *, minimal=False) -> tuple[li
             kind = instruction.get("__typename")
             if followers is None and (kind == "User" or (kind is None and "relationship_counts" in instruction)):
                 followers = user_followers(instruction, username)
-            if kind not in {"TimelinePinEntry", "TimelineAddEntries"}:
-                continue
-            raw = [instruction.get("entry")] if kind == "TimelinePinEntry" else instruction.get("entries")
-            entries = raw if isinstance(raw, list) else []
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                # TimelineTweet containers only: never treat a nested quoted post as a separate entry.
-                for content in walk_dicts(entry.get("content", {})):
-                    if content.get("__typename") != "TimelineTweet":
-                        continue
-                    tweet = mapping(mapping(content.get("tweet_results")).get("result"))
-                    if tweet.get("__typename") == "TweetWithVisibilityResults":
-                        tweet = mapping(tweet.get("tweet"))
-                    post = native_post(tweet, username, minimal=minimal)
-                    if post:
-                        post["pinned"] = kind == "TimelinePinEntry"
-                        posts[post["post_id"]] = post
-    return sorted(posts.values(), key=lambda p: int(p["post_id"]), reverse=True), followers
+            if kind in {"TimelinePinEntry", "TimelineAddEntries"}:
+                _add_instruction(posts, instruction, username, minimal=minimal)
+    return _newest(posts), followers
 
 
 def parse_mirror_timeline(html: str, username: str, *, minimal=False) -> tuple[list[dict], str | None]:
@@ -351,7 +480,9 @@ def collapsed_threads(html: str, username: str) -> list[str]:
 
 
 def make_summary(posts: list[dict]) -> dict:
-    result = {"post_count": len(posts), "verified_posts": sum(p.get("source") == "x_original" for p in posts)}
+    # The legacy collector also counts verified detail pages containing replies and quotes.
+    result = {"post_count": len(posts), "verified_posts": sum(
+        p.get("source") == "x_original" or is_native_verified(p) for p in posts)}
     for metric in METRICS:
         values = [p[metric] for p in posts if p.get(metric) is not None]
         result[metric + "_known_count"] = len(values)
@@ -535,6 +666,9 @@ def markdown_table(result: dict) -> str:
         title = re.sub(r"[\[\]\\|\n\r]", " ", post["text"])[:58]
         values = [str(post[key]) if post.get(key) is not None else "未知" for key in METRICS[:4]]
         source = "X 原帖" if post["source"] == "x_original" else "未核实：" + post["source"]
+        if is_native_verified(post) and post["source"] != "x_original":
+            source = {"x_profile": "X 主页", "x_browser_profile": "X 浏览器主页",
+                      "x_browser_detail": "X 浏览器原帖"}[post["source"]]
         lines.append(f"| {post['published_at'][:19].replace('T', ' ')} | [{title}]({post['url']}) | " +
                      " | ".join(values) + f" | {source} |")
     summary = result["summary"]
@@ -555,7 +689,7 @@ def markdown_table(result: dict) -> str:
 def save_result(result: dict, directory: Path):
     (directory / "posts.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     fields = ["post_id", "username", "published_at", "text", *METRICS, "mirror_views",
-              "url", "source", "fetched_at", "verification_error", "evidence",
+              "url", "source", "verification_method", "fetched_at", "verification_error", "evidence",
               "is_reply", "is_quote", "is_repost", "classification_verified"]
     with (directory / "posts.csv").open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")

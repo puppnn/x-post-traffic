@@ -124,7 +124,7 @@ class MirrorReferenceTests(unittest.TestCase):
                 return item
             return self.shell
         with tempfile.TemporaryDirectory() as folder, patch.object(collector, "fetch_html", side_effect=fetch):
-            return collector.collect_originals("ExampleUser", count, Path(folder), capture_mode=mode)
+            return collector.collect_originals("ExampleUser", count, Path(folder), capture_mode=mode, browser_fallback=False)
 
     def test_shell_observations_are_reference_only_and_correctly_exported(self):
         posts = [record(0, is_reply=True), record(1, is_quote=True), record(2, is_repost=True),

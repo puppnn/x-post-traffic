@@ -219,7 +219,7 @@
       var cx = margin.left + idx * slotW + slotW / 2;
       var bx = cx - barW / 2;
       var isNew = opts.isNewPost ? opts.isNewPost(post) : false;
-      var isVerified = post.classification_verified === true;
+      var isVerified = opts.isVerified && opts.isVerified(post);
       var dateStr = opts.formatShortDate ? opts.formatShortDate(post.published_at) : (post.published_at || "");
 
       var tipLines = [
@@ -508,7 +508,7 @@
     points.forEach(function (pt) {
       var p = pt.post;
       var isNew = opts.isNewPost ? opts.isNewPost(p) : false;
-      var isVerified = p.classification_verified === true;
+      var isVerified = opts.isVerified && opts.isVerified(p);
       var cx = xScale(pt.views);
       var cy = yScale(pt.rate);
 

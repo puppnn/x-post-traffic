@@ -9,10 +9,10 @@ https://github.com/puppnn/x-post-traffic
 
 执行要求：
 1. 检查macOS版本、Apple Silicon/Intel架构、所选Python绝对路径和版本。使用当前原生架构已有环境，不强行引入Rosetta。保留已有用户文件和运行数据。
-2. 只在仓库.venv安装requirements.txt所列依赖，然后运行`.venv/bin/python -m unittest discover -s tests -v`及`.venv/bin/python app.py --self-test runtime/self-test.json`。Mac不应因为缺Tk而影响网页工作台；目录选择用系统osascript。
+2. 在仓库 .venv 安装 requirements.txt 中的基础依赖。用 `.venv/bin/python -c "import playwright.async_api"` 检查可选的浏览器核实支持，优先复用现有依赖和已安装的 Chrome 或 Edge。若缺少可选依赖，请说明 requirements-browser.txt 内的版本、项目 .venv 位置及命令 `.venv/bin/python -m pip install -r requirements-browser.txt`，取得我对该项安装的明确同意后再执行。不要运行 playwright install 或下载浏览器。未开启浏览器核实时继续完成基础部署，告知缺少的能力。运行 `.venv/bin/python -m unittest discover -s tests -v` 和 `.venv/bin/python app.py --self-test runtime/self-test.json`。Mac 目录选择用系统 osascript，无需 Tk。
 3. 发现缺陷先定位并修复，重验受影响部分；相同失败不要无变化重试。Windows上已有的验证不等于Mac验证；不要凭退出码0或页面截图就宣布全部成功。
 4. 核对默认“均值与粉丝数（轻量）”，最近 10 条原创帖，排除转发、引用和回复，置顶按真实发布时间。首页和队列无需展开就能看到平均浏览量和粉丝数。默认并发 2 个账号，可选 1–4，每批最多 4 个在途请求。恰好选定 N 条且全部通过 X 原生身份和浏览量核实后才给正式均值，未知不补 0，不用更老帖子替代缺数。镜像参考只在独立字段显示，标明未核实，不能当成正式均值。粉丝数独立显示，镜像数据标注来源。轻量不保存正文、互动和 HTML，完整模式保留高级分析。
-5. 使用公开账号https://x.com/KylieHopkinsX，先N=1检查链路，网络可用后再核实N=10，保存真实结果与必要核实记录（轻量不要求HTML证据）。若被403/429、验证码、登录要求或公开镜像失效阻断，记录精确原因，不绕过限制、不关闭TLS、不索要X登录凭据、不伪造数据。
+5. 使用公开账号 https://x.com/KylieHopkinsX，先 N=1 检查链路，网络可用后再核实 N=10。浏览器核实默认开启。静态页面没有提供帖子数据时，允许使用已有兼容浏览器打开独立临时窗口，读取 X 公开页面实际加载的原生数据。不要读取个人浏览器配置、登录态或凭据。记录真实核实条数、浏览量与粉丝数来源，核对临时窗口是否随任务结束关闭。若只有镜像参考，请明确标为未核实。遇到 403、429、验证码或登录要求，记录原因，不绕过限制或关闭 TLS 校验。
 6. 用`.venv/bin/python scripts/launch.py`启动并打开浏览器，记录本任务PID/启动时间、日志和结果目录。已有本项目实例时先核对记录，不重复启动。检查实际页面、目录选择/打开、批量预检、自定义N、折叠明细/分析、导出与退出；工具仅监听127.0.0.1。
 7. 验证启动后终端关闭不会直接带走服务；需要退出时用界面“退出工具”。仅清理自己创建且身份核实的进程，不识别、展示或干预其他程序。不在回复或日志中打印会话token或凭据。
 8. 完成后保留一个正常打开的工作台供我使用，告诉我实际访问位置、再次启动方法、结果位置、修改文件、已通过/未通过项，以及关闭工具的方法。把本机部署记录写到runtime/DEPLOYMENT.md（Git忽略）；若有具体阻塞，先完成其余可做的工作并如实报告。

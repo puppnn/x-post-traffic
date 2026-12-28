@@ -81,6 +81,7 @@ def main() -> int:
     parser.add_argument("--count", type=int, default=10)
     parser.add_argument("--mode", choices=("average", "full"), default="average", help="默认均值和粉丝数，full保留正文、互动和分析")
     parser.add_argument("--account-concurrency", type=int, choices=range(1, 5), default=2, help="同时处理的账号数，默认2")
+    parser.add_argument("--no-browser-fallback", action="store_true", help="命令行抓取时不打开临时浏览器核实 X 动态页面")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--cli", action="store_true")
     parser.add_argument("--gui", action="store_true")
@@ -99,7 +100,7 @@ def main() -> int:
         if args.cli or profiles and not args.gui:
             manager = JobManager(args.state_dir or state_root())
             job = manager.start(profiles, args.count, args.output, capture_mode=args.mode,
-                                account_concurrency=args.account_concurrency)
+                                account_concurrency=args.account_concurrency, browser_fallback=not args.no_browser_fallback)
             previous = None
             while True:
                 job = manager.wait(job["id"], timeout=0.5)
