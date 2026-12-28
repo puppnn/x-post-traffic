@@ -1692,6 +1692,9 @@
     if (result && getFollowers(result) !== null && followerSourceLabel(result.followers_source)) {
       metaList.appendChild(el("span", "", "粉丝数来源 · " + followerSourceLabel(result.followers_source)));
     }
+    if (result && result.browser_name) {
+      metaList.appendChild(el("span", "", "核实浏览器 · " + result.browser_name));
+    }
     if (result && result.output_dir) {
       metaList.appendChild(el("span", "mono-path", result.output_dir));
     }
@@ -2363,13 +2366,20 @@
   }
 
   function updateBrowserHint() {
-    var unavailable = dom.browserFallback.checked && state.config.browser_available === false;
-    dom.browserHint.classList.toggle("is-unavailable", unavailable);
-    dom.browserHint.textContent = unavailable
-      ? "这台电脑暂时无法启用浏览器核实。仍可抓取公开页面，详情见账号提示。"
-      : dom.browserFallback.checked
-        ? "需要时会弹出独立的临时窗口，无需登录，抓取结束后自动关闭。"
-        : "仅从静态页面核实。X 需动态加载时，可能只有镜像参考值。";
+    var enabled = dom.browserFallback.checked;
+    var missingDriver = state.config.browser_available === false;
+    var browser = state.config.browser_hint;
+    dom.browserHint.classList.toggle("is-unavailable", enabled && (missingDriver || browser === null));
+    if (!enabled) {
+      dom.browserHint.textContent = "仅从静态页面核实。X 需动态加载时，可能只有镜像参考值。";
+    } else if (missingDriver) {
+      dom.browserHint.textContent = "缺少浏览器核实组件，请按部署说明补齐。仍可使用静态抓取。";
+    } else if (browser === null) {
+      dom.browserHint.textContent = "未检测到兼容浏览器。请确认本机已有 Chrome 或 Edge，再重开工作台。";
+    } else {
+      dom.browserHint.textContent = (browser ? "已检测到 " + browser + "。" : "自动查找本机浏览器。") +
+        "核实用的临时窗口默认最小化，结束后自动关闭。";
+    }
   }
 
   function bindEvents() {

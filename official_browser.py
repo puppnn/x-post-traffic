@@ -1,12 +1,15 @@
-"""A temporary, visible browser for public X pages that need JavaScript."""
+"""An isolated, minimized browser for public X pages that need JavaScript."""
 import asyncio
 import concurrent.futures
 import contextlib
 import importlib.util
 import re
+import sys
 import threading
 from urllib.parse import urlsplit
 
+from browser_discovery import browser_candidates
+from window_support import prevent_activation
 from x_traffic import CollectorError, mapping
 
 
@@ -65,29 +68,95 @@ class OfficialBrowser:
         self._closed = False
         self._denied_profiles = set()
         self._limited = threading.Event()
+        self.name = None
+        self.no_activate = False
+        self._cdp = self._context_id = self._anchor = self._page_lock = None
+
+    async def _background_page(self, context, *, first=False):
+        """Bind a background tab to the one temporary context in our browser."""
+        # Playwright's usual new_page() can activate the window on every navigation.
+        # Serialize just tab creation, so concurrent readers cannot receive the same Page.
+        async with self._page_lock:
+            if self._limited.is_set():
+                raise BrowserReadError("X 已限流。", 429)
+            if not first and (self._anchor is None or self._anchor.is_closed()):
+                raise BrowserReadError("后台核实窗口已关闭。")
+            params = {"url": "about:blank", "browserContextId": self._context_id, "background": True}
+            if first:
+                params.update(newWindow=True, windowState="minimized")
+            async with context.expect_page(timeout=6000) as created:
+                target = await self._cdp.send("Target.createTarget", params)
+            try:
+                page = await created.value
+                session = await context.new_cdp_session(page)
+                try:
+                    info = (await session.send("Target.getTargetInfo"))["targetInfo"]
+                    if info["targetId"] != target["targetId"] or info.get("browserContextId") != self._context_id:
+                        raise BrowserReadError("无法确认后台标签页的归属。")
+                finally:
+                    await session.detach()
+                window = await self._cdp.send("Browser.getWindowForTarget", target)
+                if window["bounds"]["windowState"] != "minimized":
+                    await self._cdp.send("Browser.setWindowBounds", {
+                        "windowId": window["windowId"], "bounds": {"windowState": "minimized"}})
+                    # Some window managers apply the request asynchronously.
+                    for _ in range(10):
+                        await asyncio.sleep(0.05)
+                        window = await self._cdp.send("Browser.getWindowForTarget", target)
+                        if window["bounds"]["windowState"] == "minimized":
+                            break
+                    else:
+                        raise BrowserReadError("无法保持核实窗口最小化，已停止该浏览器的抓取。")
+                return page
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await self._cdp.send("Target.closeTarget", target)
+                raise
 
     async def _launch(self):
         if not browser_available():
             raise BrowserReadError("未安装可选的 Playwright 组件，无法核实 X 动态页面。")
         from playwright.async_api import async_playwright, Error
         self._pw = await async_playwright().start()
-        for channel in ("chrome", "msedge", None):
+        self._page_lock = asyncio.Lock()
+        for name, options in browser_candidates():
             try:
-                self._browser = await self._pw.chromium.launch(channel=channel, headless=False, timeout=12000)
-                break
-            except Error:
+                self._browser = await self._pw.chromium.launch(
+                    **options, headless=False, timeout=12000,
+                    ignore_default_args=["--disable-popup-blocking"],
+                    args=["--start-minimized", "--mute-audio", "--disable-notifications"])
+                # A fixed emulated viewport resizes and restores a minimized native window.
+                context = await self._browser.new_context(accept_downloads=False, no_viewport=True)
+                self._cdp = await self._browser.new_browser_cdp_session()
+                ids = (await self._cdp.send("Target.getBrowserContexts"))["browserContextIds"]
+                if len(ids) != 1:
+                    raise BrowserReadError("无法确认唯一的临时浏览器上下文。")
+                self._context_id = ids[0]
+                # Keep one inert tab so closing the last detail page cannot recreate a window.
+                self._anchor = await self._background_page(context, first=True)
+                if sys.platform == "win32":
+                    # Only the browser on our own pipe, never a desktop-wide browser search.
+                    with contextlib.suppress(Error, OSError):
+                        info = await self._cdp.send("SystemInfo.getProcessInfo")
+                        pids = [p["id"] for p in info.get("processInfo", []) if p.get("type") == "browser"]
+                        if len(pids) == 1:
+                            self.no_activate = prevent_activation(pids[0])
+                self.name = name
+                return context
+            except (Error, BrowserReadError, KeyError, OSError):
+                if self._browser is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(self._browser.close(), 5)
+                self._browser = self._cdp = self._anchor = None
                 continue
-        if self._browser is None:
-            raise BrowserReadError("无法打开临时浏览器。请检查本机是否有可用的 Chrome 或 Edge。")
-        # No profile directory, login state, credentials or persistent storage are supplied.
-        return await self._browser.new_context(accept_downloads=False)
+        raise BrowserReadError("未能启动可最小化的浏览器，请检查本机的 Chrome 或 Edge 及其版本。")
 
     async def _navigate(self, context, handle, post_id, minimal, on_limit):
         from x_traffic import parse_browser_detail, parse_browser_profile
 
         detail = post_id is not None
         url = f"https://x.com/{handle}" + (f"/status/{post_id}" if detail else "")
-        page = await context.new_page()
+        page = await self._background_page(context)
         responses = asyncio.Queue()
 
         def limit():
@@ -113,6 +182,8 @@ class OfficialBrowser:
         fans = timeline = None
         cutoff = None
         try:
+            if self._limited.is_set():
+                raise BrowserReadError("X 已限流。", 429)
             try:
                 document = await page.goto(url, wait_until="commit", timeout=18000)
             except Exception as exc:

@@ -257,7 +257,7 @@ def _collect(profile, count, output_root, progress, cancel, event, capture_mode,
                 resource_attempts[resource] = resource_attempts.get(resource, 0) + 1
                 current = verified_progress
             emit("verify" if post_id else "discover", current, "正在通过临时浏览器核实 X 原帖…" if post_id
-                 else "正在打开临时浏览器，读取 X 公开主页…")
+                 else "正在后台读取 X 公开主页…")
             try:
                 return gate.browser.read(username, post_id, minimal=minimal, cancel=cancel, on_limit=gate.limit,
                                          limited=gate.limited)
@@ -525,6 +525,8 @@ def _collect(profile, count, output_root, progress, cancel, event, capture_mode,
         "timeline_sources": sources, "warnings": list(dict.fromkeys(warnings)),
         "requests_used": requests_used, "rate_limited": rate_limited, "browser_pages": browser_pages,
         "browser_fallback": browser_fallback,
+        "browser_name": gate.browser.name if browser_pages else None,
+        "browser_no_activate": gate.browser.no_activate if browser_pages else None,
         "request_diagnostics": request_diagnostics,
         "coverage_complete": coverage, "timeline_exhausted": timeline_exhausted,
         "profile_native_reused": sum(p.get("verification_method") in ("x_profile_native", "browser_profile_native")
